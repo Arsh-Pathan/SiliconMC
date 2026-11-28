@@ -752,6 +752,7 @@ version = "0.1.0"
 dependencies = [
  "mc-data",
  "mc-math",
+ "mc-nbt",
  "mc-oracle",
  "mc-world",
  "serde_json",
