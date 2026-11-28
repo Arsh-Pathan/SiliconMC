@@ -1,5 +1,5 @@
 use crate::admin::AdminStore;
-use crate::advancements::PlayerAdvancements;
+use crate::advancements::{PlayerAdvancements, load_vanilla_advancement_trees};
 use crate::auth::{ServerKeypair, verify_mojang_session};
 use crate::commands::{self, CommandAction};
 use crate::config::ServerConfig;
@@ -34,23 +34,24 @@ use mc_data::block_extra::{FIRE_STATE_ID, is_tnt};
 use mc_data::gameplay_tables::enchantment_by_id;
 use mc_data::items::item_by_id;
 use mc_data::loot_and_tools::{block_loot, entity_loot, item_combat_stats};
-use mc_data::recipes::{block_entity_types, food_info, menu_types};
+use mc_data::recipes::{block_entity_types, food_info, match_crafting, menu_types};
 use mc_data::{
     BlockStateId, ENTITY_TYPE_PLAYER_ID, LoadedDatapacks, PROTOCOL_VERSION, VERSION_NAME,
     static_registry_protocol_id,
 };
 use mc_math::{BlockPos, ChunkPos, Vec3};
+use mc_nbt::{NbtCompound, NbtTag};
 use mc_proto::{
-    BossBarColor, BossBarOverlay, ClientCommandAction, ClientIntent, CommandSuggestionEntry,
-    ConfigServerbound, Difficulty, DisplaySlot, EntityDataValue, EquipmentSlot, FramedConnection,
-    GameProfile, HandshakeIntention, InteractionHand, KnownPack, LoginServerbound,
-    ObjectiveMethod, ObjectiveRenderType, PackedRegistryEntry, PacketWriter, PlayExtra2Serverbound,
-    PlayExtra3Serverbound, PlayExtraServerbound, PlayLoginPacket, PlayRespawnPacket,
-    PlayServerbound, PlayerActionType, PlayerTeamParams, RecipeBookEntryWire,
-    RecipeBookSettingsWire, RecipeDisplayWire, SlotDisplayWire,
-    SoundSource, StatusServerbound, SwingAnimationType, TeamCollisionRule, TeamColor,
-    TeamVisibility, animate_action, decode_play_extra2_serverbound,
-    decode_play_extra3_serverbound, encode_config_custom_payload_brand, encode_config_finish,
+    AdvancementWireEntry, BossBarColor, BossBarOverlay, ClientCommandAction, ClientIntent,
+    CommandSuggestionEntry, ConfigServerbound, Difficulty, DisplaySlot, EntityDataValue,
+    EquipmentSlot, FramedConnection, GameProfile, HandshakeIntention, InteractionHand, KnownPack,
+    LoginServerbound, ObjectiveMethod, ObjectiveRenderType, PackedRegistryEntry, PacketWriter,
+    PlayExtra2Serverbound, PlayExtra3Serverbound, PlayExtra4Serverbound, PlayExtraServerbound,
+    PlayLoginPacket, PlayRespawnPacket, PlayServerbound, PlayerActionType, PlayerTeamParams,
+    RecipeBookEntryWire, RecipeBookSettingsWire, RecipeDisplayWire, SlotDisplayWire, SoundSource,
+    StatusServerbound, SwingAnimationType, TeamCollisionRule, TeamColor, TeamVisibility,
+    animate_action, decode_play_extra2_serverbound, decode_play_extra3_serverbound,
+    decode_play_extra4_serverbound, encode_config_custom_payload_brand, encode_config_finish,
     encode_config_registry_data, encode_config_select_known_packs,
     encode_config_update_enabled_features, encode_config_update_tags_raw,
     encode_login_compression, encode_login_disconnect, encode_login_finished, encode_login_hello,
@@ -63,15 +64,15 @@ use mc_proto::{
     encode_play_container_set_content, encode_play_container_set_data,
     encode_play_container_set_slot, encode_play_disconnect, encode_play_entity_event,
     encode_play_entity_position_sync, encode_play_explode, encode_play_forget_level_chunk,
-    encode_play_game_event, encode_play_hurt_animation, encode_play_initialize_border,
-    encode_play_keep_alive, encode_play_level_chunk_with_light, encode_play_level_event,
-    encode_play_light_update, encode_play_open_screen, encode_play_open_sign_editor,
-    encode_play_player_abilities, encode_play_player_combat_kill, encode_play_player_info_add,
-    encode_play_player_info_remove, encode_play_player_position, encode_play_recipe_book_add,
+    encode_play_game_event, encode_play_game_rule_values, encode_play_hurt_animation,
+    encode_play_initialize_border, encode_play_keep_alive, encode_play_level_chunk_with_light,
+    encode_play_level_event, encode_play_light_update, encode_play_open_screen,
+    encode_play_open_sign_editor, encode_play_place_ghost_recipe_wire, encode_play_player_abilities,
+    encode_play_player_combat_kill, encode_play_player_info_add, encode_play_player_info_remove,
+    encode_play_player_position, encode_play_pong_response, encode_play_recipe_book_add,
     encode_play_recipe_book_settings, encode_play_remove_entities, encode_play_remove_mob_effect,
-    encode_play_reset_score, encode_play_select_advancements_tab,
-    encode_play_set_action_bar_text, encode_play_set_border_size,
-    encode_play_set_chunk_cache_center, encode_play_set_default_spawn,
+    encode_play_reset_score, encode_play_select_advancements_tab, encode_play_set_action_bar_text,
+    encode_play_set_border_size, encode_play_set_chunk_cache_center, encode_play_set_default_spawn,
     encode_play_set_display_objective, encode_play_set_entity_data,
     encode_play_set_entity_motion, encode_play_set_equipment, encode_play_set_experience,
     encode_play_set_health, encode_play_set_held_slot, encode_play_set_objective,
@@ -80,9 +81,10 @@ use mc_proto::{
     encode_play_set_player_team_remove, encode_play_set_score, encode_play_set_subtitle_text,
     encode_play_set_time, encode_play_set_title_text, encode_play_set_titles_animation,
     encode_play_stop_sound, encode_play_swing_animation, encode_play_system_chat,
-    encode_play_take_item_entity, encode_play_update_mob_effect, encode_play_update_recipes,
-    encode_status_pong, encode_status_response, offline_player_uuid, player_command_action,
-    player_input_flags, text_component,
+    encode_play_tab_list, encode_play_tag_query, encode_play_take_item_entity,
+    encode_play_update_mob_effect, encode_play_update_recipes, encode_status_pong,
+    encode_status_response, offline_player_uuid, player_command_action, player_input_flags,
+    text_component,
 };
 use mc_world::{
     Arena, BED_EXPLOSION_POWER, BedInteractResult, BlockEntityKind, BlockWorld,
@@ -255,6 +257,10 @@ enum TickEvent {
         handle: PlayerHandle,
         packet: PlayExtra3Serverbound,
     },
+    Extra4Packet {
+        handle: PlayerHandle,
+        packet: PlayExtra4Serverbound,
+    },
     Disconnect {
         handle: PlayerHandle,
     },
@@ -305,6 +311,7 @@ struct SharedContext {
     config: ServerConfig,
     keypair: ServerKeypair,
     datapacks: Arc<LoadedDatapacks>,
+    advancement_trees: Arc<Vec<AdvancementWireEntry>>,
     network_tags_payload: Option<Vec<u8>>,
     commands_packet: Vec<u8>,
     online_count: AtomicI32,
@@ -357,6 +364,8 @@ impl MinecraftServer {
         }
 
         let commands_packet = commands::build_commands_packet();
+        let advancement_trees = Arc::new(load_vanilla_advancement_trees(&config.data_dir));
+        info!("Loaded {} vanilla advancement tree nodes", advancement_trees.len());
 
         let addr = format!("{}:{}", config.bind_addr, config.port);
         let listener = TcpListener::bind(&addr).await?;
@@ -422,6 +431,7 @@ impl MinecraftServer {
             config,
             keypair,
             datapacks,
+            advancement_trees,
             network_tags_payload,
             commands_packet,
             online_count: AtomicI32::new(0),
@@ -700,61 +710,424 @@ impl SimState {
         }
     }
 
-    fn send_recipe_book_init(tx: &mpsc::UnboundedSender<Vec<u8>>, settings: RecipeBookSettingsWire) {
+    fn award_player_advancements<F>(&mut self, handle: PlayerHandle, f: F)
+    where
+        F: FnOnce(&mut PlayerAdvancements) -> Vec<(&'static str, &'static str)>,
+    {
+        let res = self.players.get_mut(handle).map(|p| {
+            let awarded = f(&mut p.advancements);
+            (p.profile.name.clone(), awarded)
+        });
+        if let Some((pname, awarded)) = res {
+            self.announce_advancements(&pname, awarded);
+        }
+    }
+
+    fn span_to_slot_display(span: mc_data::recipes::IngredientSpan) -> SlotDisplayWire {
+        let pool = &mc_data::recipes::INGREDIENT_POOL;
+        let s = span.start as usize;
+        let e = (s + span.len as usize).min(pool.len());
+        if span.len == 0 || s >= pool.len() {
+            SlotDisplayWire::Empty
+        } else if e - s == 1 {
+            SlotDisplayWire::Item(pool[s] as i32)
+        } else {
+            SlotDisplayWire::Composite(pool[s..e].iter().map(|&id| SlotDisplayWire::Item(id as i32)).collect())
+        }
+    }
+
+    fn span_to_req_items(span: mc_data::recipes::IngredientSpan) -> Option<Vec<i32>> {
+        let pool = &mc_data::recipes::INGREDIENT_POOL;
+        let s = span.start as usize;
+        let e = (s + span.len as usize).min(pool.len());
+        if span.len == 0 || s >= e {
+            None
+        } else {
+            Some(pool[s..e].iter().map(|&id| id as i32).collect())
+        }
+    }
+
+    fn build_recipe_book_entry(recipe_id: i32) -> Option<RecipeBookEntryWire> {
         let craft_table_id = mc_data::items::item_by_name("minecraft:crafting_table")
             .map(|i| i.id as i32)
             .unwrap_or(1);
-        let mut furnace_inputs: Vec<i32> = mc_data::recipes::COOKING_RECIPES
+        let furnace_id = mc_data::items::item_by_name("minecraft:furnace")
+            .map(|i| i.id as i32)
+            .unwrap_or(craft_table_id);
+        let blast_id = mc_data::items::item_by_name("minecraft:blast_furnace")
+            .map(|i| i.id as i32)
+            .unwrap_or(furnace_id);
+        let smoker_id = mc_data::items::item_by_name("minecraft:smoker")
+            .map(|i| i.id as i32)
+            .unwrap_or(furnace_id);
+
+        let cat_craft = static_registry_protocol_id(
+            "minecraft:recipe_book_category",
+            "minecraft:crafting_misc",
+        )
+        .or_else(|| {
+            static_registry_protocol_id(
+                "minecraft:recipe_book_category",
+                "minecraft:crafting_building_blocks",
+            )
+        })
+        .unwrap_or(0);
+        let cat_furnace = static_registry_protocol_id(
+            "minecraft:recipe_book_category",
+            "minecraft:furnace_misc",
+        )
+        .unwrap_or(cat_craft);
+        let cat_blast = static_registry_protocol_id(
+            "minecraft:recipe_book_category",
+            "minecraft:blast_furnace_misc",
+        )
+        .unwrap_or(cat_furnace);
+        let cat_smoker = static_registry_protocol_id(
+            "minecraft:recipe_book_category",
+            "minecraft:smoker_food",
+        )
+        .unwrap_or(cat_furnace);
+
+        if recipe_id < 1 {
+            return None;
+        }
+        let idx0 = (recipe_id - 1) as usize;
+        let shaped_len = mc_data::recipes::SHAPED_RECIPES.len();
+        let shapeless_len = mc_data::recipes::SHAPELESS_RECIPES.len();
+        if idx0 < shaped_len {
+            let r = &mc_data::recipes::SHAPED_RECIPES[idx0];
+            let w = (r.width as usize).clamp(1, 3);
+            let h = (r.height as usize).clamp(1, 3);
+            let mut ings = Vec::with_capacity(w * h);
+            let mut reqs = Vec::new();
+            for row in 0..h {
+                for col in 0..w {
+                    let span = r.cells[row * w + col];
+                    ings.push(Self::span_to_slot_display(span));
+                    if let Some(items) = Self::span_to_req_items(span) {
+                        reqs.push(items);
+                    }
+                }
+            }
+            return Some(RecipeBookEntryWire {
+                id: recipe_id,
+                display: RecipeDisplayWire::CraftingShaped {
+                    width: w as i32,
+                    height: h as i32,
+                    ingredients: ings,
+                    result: SlotDisplayWire::ItemStack {
+                        item_id: r.result_item as i32,
+                        count: r.result_count.max(1) as i32,
+                    },
+                    crafting_station: SlotDisplayWire::Item(craft_table_id),
+                },
+                group: None,
+                category_id: cat_craft,
+                requirements: if reqs.is_empty() { None } else { Some(reqs) },
+                notification: false,
+                highlight: false,
+            });
+        }
+
+        let sl_idx = idx0 - shaped_len;
+        if sl_idx < shapeless_len {
+            let r = &mc_data::recipes::SHAPELESS_RECIPES[sl_idx];
+            let mut ings = Vec::with_capacity(r.len as usize);
+            let mut reqs = Vec::new();
+            for j in 0..(r.len as usize).min(9) {
+                let span = r.ingredients[j];
+                ings.push(Self::span_to_slot_display(span));
+                if let Some(items) = Self::span_to_req_items(span) {
+                    reqs.push(items);
+                }
+            }
+            if ings.is_empty() {
+                return None;
+            }
+            return Some(RecipeBookEntryWire {
+                id: recipe_id,
+                display: RecipeDisplayWire::CraftingShapeless {
+                    ingredients: ings,
+                    result: SlotDisplayWire::ItemStack {
+                        item_id: r.result_item as i32,
+                        count: r.result_count.max(1) as i32,
+                    },
+                    crafting_station: SlotDisplayWire::Item(craft_table_id),
+                },
+                group: None,
+                category_id: cat_craft,
+                requirements: if reqs.is_empty() { None } else { Some(reqs) },
+                notification: false,
+                highlight: false,
+            });
+        }
+
+        let ck_idx = sl_idx - shapeless_len;
+        let r = mc_data::recipes::COOKING_RECIPES.get(ck_idx)?;
+        let (station, cat_id) = match r.kind {
+            0 => (furnace_id, cat_furnace),
+            1 => (blast_id, cat_blast),
+            2 => (smoker_id, cat_smoker),
+            _ => return None,
+        };
+        let reqs = Self::span_to_req_items(r.ingredient).map(|v| vec![v]);
+        Some(RecipeBookEntryWire {
+            id: recipe_id,
+            display: RecipeDisplayWire::Furnace {
+                ingredient: Self::span_to_slot_display(r.ingredient),
+                fuel: SlotDisplayWire::AnyFuel,
+                result: SlotDisplayWire::ItemStack {
+                    item_id: r.result_item as i32,
+                    count: r.result_count.max(1) as i32,
+                },
+                crafting_station: SlotDisplayWire::Item(station),
+                duration: r.cook_time as i32,
+                experience: r.experience,
+            },
+            group: None,
+            category_id: cat_id,
+            requirements: reqs,
+            notification: false,
+            highlight: false,
+        })
+    }
+
+    fn collect_cooking_inputs(kind: u8) -> Vec<i32> {
+        let pool = &mc_data::recipes::INGREDIENT_POOL;
+        let mut out: Vec<i32> = mc_data::recipes::COOKING_RECIPES
             .iter()
-            .filter(|r| r.kind == 0)
+            .filter(|r| r.kind == kind)
             .flat_map(|r| {
                 let s = r.ingredient.start as usize;
-                let e = (s + r.ingredient.len as usize).min(mc_data::recipes::INGREDIENT_POOL.len());
-                mc_data::recipes::INGREDIENT_POOL[s..e].iter().map(|&id| id as i32)
+                let e = (s + r.ingredient.len as usize).min(pool.len());
+                pool[s..e].iter().map(|&id| id as i32)
             })
             .collect();
-        furnace_inputs.sort_unstable();
-        furnace_inputs.dedup();
-        furnace_inputs.truncate(32);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn send_recipe_book_init(tx: &mpsc::UnboundedSender<Vec<u8>>, settings: RecipeBookSettingsWire) {
+        let furnace_inputs = Self::collect_cooking_inputs(mc_data::recipes::COOK_SMELTING);
+        let blast_inputs = Self::collect_cooking_inputs(mc_data::recipes::COOK_BLASTING);
+        let smoker_inputs = Self::collect_cooking_inputs(mc_data::recipes::COOK_SMOKING);
+        let pool = &mc_data::recipes::INGREDIENT_POOL;
+        let sc_inputs: Vec<(Vec<i32>, SlotDisplayWire)> = mc_data::recipes::STONECUTTING_RECIPES
+            .iter()
+            .filter_map(|r| {
+                let s = r.ingredient.start as usize;
+                let e = (s + r.ingredient.len as usize).min(pool.len());
+                if r.ingredient.len == 0 || s >= e {
+                    return None;
+                }
+                let items: Vec<i32> = pool[s..e].iter().map(|&id| id as i32).collect();
+                Some((
+                    items,
+                    SlotDisplayWire::ItemStack {
+                        item_id: r.result_item as i32,
+                        count: r.result_count.max(1) as i32,
+                    },
+                ))
+            })
+            .collect();
+        let sc_refs: Vec<(&[i32], SlotDisplayWire)> = sc_inputs
+            .iter()
+            .map(|(v, d)| (v.as_slice(), d.clone()))
+            .collect();
+
         let _ = tx.send(encode_play_update_recipes(
-            &[("minecraft:furnace_input", &furnace_inputs)],
-            &[],
+            &[
+                ("minecraft:furnace_input", &furnace_inputs),
+                ("minecraft:blast_furnace_input", &blast_inputs),
+                ("minecraft:smoker_input", &smoker_inputs),
+            ],
+            &sc_refs,
         ));
         let _ = tx.send(encode_play_recipe_book_settings(settings));
 
-        // Populate starter crafting recipe entries cleanly so the vanilla Recipe Book displays entries on join.
-        let cat_blocks = static_registry_protocol_id("minecraft:recipe_book_category", "minecraft:crafting_building_blocks").unwrap_or(0);
-        let mut entries = Vec::new();
-        for (idx, r) in mc_data::recipes::SHAPELESS_RECIPES.iter().take(64).enumerate() {
-            let mut ings = Vec::new();
-            for j in 0..r.len as usize {
-                let span = r.ingredients[j];
-                let s = span.start as usize;
-                if span.len > 0 && s < mc_data::recipes::INGREDIENT_POOL.len() {
-                    ings.push(SlotDisplayWire::Item(mc_data::recipes::INGREDIENT_POOL[s] as i32));
-                }
-            }
-            if !ings.is_empty() {
-                entries.push(RecipeBookEntryWire {
-                    id: (idx + 1) as i32,
-                    display: RecipeDisplayWire::CraftingShapeless {
-                        ingredients: ings,
-                        result: SlotDisplayWire::ItemStack {
-                            item_id: r.result_item as i32,
-                            count: r.result_count.max(1) as i32,
-                        },
-                        crafting_station: SlotDisplayWire::Item(craft_table_id),
-                    },
-                    group: None,
-                    category_id: cat_blocks,
-                    requirements: None,
-                    notification: false,
-                    highlight: false,
-                });
-            }
-        }
+        let total = mc_data::recipes::SHAPED_RECIPES.len()
+            + mc_data::recipes::SHAPELESS_RECIPES.len()
+            + mc_data::recipes::COOKING_RECIPES.len();
+        let entries: Vec<RecipeBookEntryWire> = (1..=total as i32)
+            .filter_map(Self::build_recipe_book_entry)
+            .collect();
         if !entries.is_empty() {
             let _ = tx.send(encode_play_recipe_book_add(&entries, true));
+        }
+    }
+
+    fn handle_place_recipe(
+        &mut self,
+        handle: PlayerHandle,
+        container_id: i32,
+        recipe_id: i32,
+        use_max_items: bool,
+    ) {
+        let Some(entry) = Self::build_recipe_book_entry(recipe_id) else {
+            return;
+        };
+        let Some(p) = self.players.get_mut(handle) else {
+            return;
+        };
+        let (grid_w, grid_h) = if container_id == 0 {
+            (2usize, 2usize)
+        } else if let Some(OpenMenu::CraftingTable {
+            container_id: cid, ..
+        }) = p.open_menu
+        {
+            if cid == container_id {
+                (3, 3)
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
+
+        let idx0 = (recipe_id - 1) as usize;
+        let shaped_len = mc_data::recipes::SHAPED_RECIPES.len();
+        let shapeless_len = mc_data::recipes::SHAPELESS_RECIPES.len();
+        let grid_len = grid_w * grid_h;
+        let mut required_spans = vec![mc_data::recipes::IngredientSpan { start: 0, len: 0 }; grid_len];
+        if idx0 < shaped_len {
+            let r = &mc_data::recipes::SHAPED_RECIPES[idx0];
+            if (r.width as usize) > grid_w || (r.height as usize) > grid_h {
+                let _ = p.tx.send(encode_play_place_ghost_recipe_wire(container_id, &entry.display));
+                return;
+            }
+            for row in 0..r.height as usize {
+                for col in 0..r.width as usize {
+                    required_spans[row * grid_w + col] = r.cells[row * (r.width as usize) + col];
+                }
+            }
+        } else if idx0 - shaped_len < shapeless_len {
+            let r = &mc_data::recipes::SHAPELESS_RECIPES[idx0 - shaped_len];
+            if (r.len as usize) > grid_len {
+                let _ = p.tx.send(encode_play_place_ghost_recipe_wire(container_id, &entry.display));
+                return;
+            }
+            for j in 0..r.len as usize {
+                required_spans[j] = r.ingredients[j];
+            }
+        } else {
+            let _ = p.tx.send(encode_play_place_ghost_recipe_wire(container_id, &entry.display));
+            return;
+        }
+
+        // Simulate returning current grid items to player storage (slots 9..45), then placing recipe
+        let mut sim_inv = p.inventory.clone();
+        if container_id == 0 {
+            for s in 1..=4 {
+                if !sim_inv.slots[s].is_empty() {
+                    let st = std::mem::take(&mut sim_inv.slots[s]);
+                    sim_inv.give_item(st.item_id, st.count as u32);
+                }
+            }
+        } else if let Some(OpenMenu::CraftingTable { slots, .. }) = &p.open_menu {
+            for st in slots.iter().skip(1) {
+                if !st.is_empty() {
+                    sim_inv.give_item(st.item_id, st.count as u32);
+                }
+            }
+        }
+
+        let mut grid = vec![ItemStack::EMPTY; grid_len];
+        let max_sets = if use_max_items { 64u8 } else { 1u8 };
+        let mut placed_any = false;
+        for set_idx in 0..max_sets {
+            let mut candidate_inv = sim_inv.clone();
+            let mut set_items = vec![None::<ItemStack>; grid_len];
+            let mut ok = true;
+            for (gi, span) in required_spans.iter().enumerate() {
+                if span.is_empty() {
+                    continue;
+                }
+                let found_slot = (9..45usize).find(|&si| {
+                    let st = &candidate_inv.slots[si];
+                    !st.is_empty()
+                        && span.matches(st.item_id)
+                        && (grid[gi].is_empty()
+                            || (grid[gi].item_id == st.item_id
+                                && grid[gi].count < grid[gi].max_stack_size()))
+                });
+                if let Some(si) = found_slot {
+                    let taken_id = candidate_inv.slots[si].item_id;
+                    let taken_comp_added = candidate_inv.slots[si].added_components.clone();
+                    let taken_comp_removed = candidate_inv.slots[si].removed_components.clone();
+                    if candidate_inv.slots[si].count <= 1 {
+                        candidate_inv.slots[si] = ItemStack::EMPTY;
+                    } else {
+                        candidate_inv.slots[si].count -= 1;
+                    }
+                    let mut one = ItemStack::new(taken_id, 1);
+                    one.added_components = taken_comp_added;
+                    one.removed_components = taken_comp_removed;
+                    set_items[gi] = Some(one);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                if set_idx == 0 {
+                    let _ = p.tx.send(encode_play_place_ghost_recipe_wire(
+                        container_id,
+                        &entry.display,
+                    ));
+                    return;
+                }
+                break;
+            }
+            placed_any = true;
+            sim_inv = candidate_inv;
+            for (gi, maybe_one) in set_items.into_iter().enumerate() {
+                if let Some(one) = maybe_one {
+                    if grid[gi].is_empty() {
+                        grid[gi] = one;
+                    } else {
+                        grid[gi].count += 1;
+                    }
+                }
+            }
+        }
+        if !placed_any {
+            let _ = p.tx.send(encode_play_place_ghost_recipe_wire(container_id, &entry.display));
+            return;
+        }
+
+        let grid_ids: Vec<u16> = grid.iter().map(|s| s.item_id).collect();
+        let craft_out = match_crafting(grid_w, grid_h, &grid_ids)
+            .map(|(id, cnt)| ItemStack::new(id, cnt))
+            .unwrap_or(ItemStack::EMPTY);
+
+        p.inventory.slots[9..45].clone_from_slice(&sim_inv.slots[9..45]);
+        let sid = p.inventory.next_state_id();
+        if container_id == 0 {
+            p.inventory.slots[0] = craft_out;
+            for (i, st) in grid.into_iter().enumerate() {
+                p.inventory.slots[1 + i] = st;
+            }
+            let _ = p.tx.send(encode_play_container_set_content(
+                0,
+                sid,
+                &p.inventory.slots,
+                &p.inventory.carried,
+            ));
+        } else if let Some(OpenMenu::CraftingTable { ref mut slots, .. }) = p.open_menu {
+            slots[0] = craft_out;
+            for (i, st) in grid.into_iter().enumerate() {
+                slots[1 + i] = st;
+            }
+            let mut flat = Vec::with_capacity(10 + 36);
+            flat.extend_from_slice(slots);
+            flat.extend_from_slice(&p.inventory.slots[9..45]);
+            let _ = p.tx.send(encode_play_container_set_content(
+                container_id,
+                sid,
+                &flat,
+                &p.inventory.carried,
+            ));
         }
     }
 
@@ -1896,20 +2269,32 @@ impl SimState {
                     }
                 });
                 if let Some(mh) = hit_mob {
-                    let mut died_eid = None;
+                    let mut died_info: Option<(i32, String)> = None;
                     if let Some(ent) = self.entities.get_mut(mh) {
-                        if let EntityKind::Mob { ref mut health, .. } = ent.kind {
+                        if let EntityKind::Mob {
+                            ref type_name,
+                            ref mut health,
+                            ..
+                        } = ent.kind
+                        {
                             *health = (*health - damage).max(0.0);
                             if *health <= 0.0 {
-                                died_eid = Some(ent.entity_id);
+                                died_info = Some((ent.entity_id, type_name.clone()));
                             }
                         }
                     }
-                    if let Some(eid) = died_eid {
+                    if let Some((eid, mtype)) = died_info {
                         self.entities.remove(mh);
                         let rm = encode_play_remove_entities(&[eid]);
                         for (_, p) in self.players.iter() {
                             let _ = p.tx.send(rm.clone());
+                        }
+                        let killer_h = self
+                            .players
+                            .iter()
+                            .find_map(|(ph, p)| if p.entity_id == owner_eid { Some(ph) } else { None });
+                        if let Some(oh) = killer_h {
+                            self.award_player_advancements(oh, |adv| adv.check_entity_killed(&mtype));
                         }
                     }
                 }
@@ -1964,8 +2349,9 @@ impl SimState {
         }
 
         let brew_updates = self.world.tick_brewing_stands();
+        let mut brew_winners = Vec::new();
         for (pos, brew_time, fuel, slots_changed) in brew_updates {
-            for (_, p) in self.players.iter() {
+            for (ph, p) in self.players.iter() {
                 if let Some(OpenMenu::Workstation(WorkstationMenu::BrewingStand {
                     container_id,
                     pos: bpos,
@@ -1974,12 +2360,18 @@ impl SimState {
                     if *bpos == pos {
                         let _ = p.tx.send(encode_play_container_set_data(*container_id, 0, brew_time));
                         let _ = p.tx.send(encode_play_container_set_data(*container_id, 1, fuel as i16));
+                        if slots_changed && brew_time == 0 {
+                            brew_winners.push(ph);
+                        }
                     }
                 }
             }
             if slots_changed {
                 self.sync_open_block_container(pos);
             }
+        }
+        for ph in brew_winners {
+            self.award_player_advancements(ph, |adv| adv.check_brewed_potion());
         }
 
         // 5b. Tick Jukeboxes & Beacon pyramids (every 80 ticks aura pulse + sky check)
@@ -2707,17 +3099,28 @@ impl SimState {
 
     fn open_block_menu(&mut self, handle: PlayerHandle, pos: BlockPos) -> bool {
         let st = self.world.get_block(pos);
+        let bname = st.block_name();
         let kind = block_behavior(st.0).kind;
 
+        let is_named_ws = matches!(
+            bname,
+            "minecraft:grindstone"
+                | "minecraft:cartography_table"
+                | "minecraft:loom"
+                | "minecraft:crafter"
+        );
+
         // Interactive workstations handled by WorkstationMenu
-        if matches!(
-            kind,
-            KIND_BREWING_STAND
-                | KIND_ENCHANTING_TABLE
-                | KIND_ANVIL
-                | KIND_SMITHING_TABLE
-                | KIND_STONECUTTER
-        ) {
+        if is_named_ws
+            || matches!(
+                kind,
+                KIND_BREWING_STAND
+                    | KIND_ENCHANTING_TABLE
+                    | KIND_ANVIL
+                    | KIND_SMITHING_TABLE
+                    | KIND_STONECUTTER
+            )
+        {
             let bstate = if kind == KIND_BREWING_STAND {
                 let Some(be) = self.world.ensure_block_entity(pos) else {
                     return false;
@@ -2740,14 +3143,20 @@ impl SimState {
             };
             let cid = p.next_container_id;
             p.next_container_id = (p.next_container_id % 100) + 1;
-            let ws = match kind {
-                KIND_BREWING_STAND => WorkstationMenu::new_brewing_stand(cid, pos),
-                KIND_ENCHANTING_TABLE => {
-                    WorkstationMenu::new_enchanting(cid, pos, p.enchantment_seed, bookshelves)
-                }
-                KIND_ANVIL => WorkstationMenu::new_anvil(cid, pos),
-                KIND_SMITHING_TABLE => WorkstationMenu::new_smithing(cid),
-                _ => WorkstationMenu::new_stonecutter(cid),
+            let ws = match bname {
+                "minecraft:grindstone" => WorkstationMenu::new_grindstone(cid),
+                "minecraft:cartography_table" => WorkstationMenu::new_cartography(cid),
+                "minecraft:loom" => WorkstationMenu::new_loom(cid),
+                "minecraft:crafter" => WorkstationMenu::new_crafter(cid, pos),
+                _ => match kind {
+                    KIND_BREWING_STAND => WorkstationMenu::new_brewing_stand(cid, pos),
+                    KIND_ENCHANTING_TABLE => {
+                        WorkstationMenu::new_enchanting(cid, pos, p.enchantment_seed, bookshelves)
+                    }
+                    KIND_ANVIL => WorkstationMenu::new_anvil(cid, pos),
+                    KIND_SMITHING_TABLE => WorkstationMenu::new_smithing(cid),
+                    _ => WorkstationMenu::new_stonecutter(cid),
+                },
             };
             p.inventory.next_state_id();
             let packets = if let Some(ref st) = bstate {
@@ -3013,6 +3422,7 @@ impl SimState {
 
                         if let Some(veid) = trade_villager {
                             self.live_entities.add_villager_xp(veid, 5);
+                            self.award_player_advancements(handle, |adv| adv.check_traded_villager());
                         }
                         if let Some(bp) = sync_pos {
                             self.sync_open_block_container(bp);
@@ -3384,6 +3794,7 @@ impl SimState {
                 if let Some(p) = self.players.get_mut(handle) {
                     p.spawnpoint = Some(bed_pos);
                 }
+                self.award_player_advancements(handle, |adv| adv.check_slept_in_bed());
                 let bar_msg = if required_count == usize::MAX {
                     format!("{sleeping_count} player(s) sleeping (night skip disabled)")
                 } else {
@@ -3459,6 +3870,13 @@ impl SimState {
                     for (_, p) in self.players.iter() {
                         let _ = p.tx.send(ev.clone());
                     }
+                    self.award_player_advancements(handle, |adv| {
+                        if tamed {
+                            adv.check_tamed_animal()
+                        } else {
+                            adv.check_bred_animals()
+                        }
+                    });
                 }
             }
             MobInteractOutcome::OpenVillagerTrade {
@@ -4799,11 +5217,14 @@ fn process_event(
             }
 
             let advancements = PlayerAdvancements::load(sim.world.world_dir(), profile.uuid);
-            let adv_sync = advancements.encode_sync_packet(true, false);
+            let adv_sync = advancements.encode_sync_packet_with_trees(&ctx.advancement_trees, true, false);
             if !adv_sync.is_empty() {
                 let _ = tx.send(adv_sync);
             }
             let _ = tx.send(encode_play_select_advancements_tab(Some("minecraft:story/root")));
+            if let Ok(tab_pkt) = encode_play_tab_list("SiliconMC 26.3", "Powered by Rust") {
+                let _ = tx.send(tab_pkt);
+            }
 
             let join_msg = format!("{} joined the game", profile.name);
             let _ = tx.send(encode_play_system_chat(&join_msg, false).unwrap_or_default());
@@ -5182,8 +5603,16 @@ fn process_event(
                         hit,
                         sequence,
                     } => {
-                        let clicked_kind = block_behavior(sim.world.get_block(hit.pos).0).kind;
+                        let hit_st = sim.world.get_block(hit.pos);
+                        let clicked_kind = block_behavior(hit_st.0).kind;
+                        let clicked_name = hit_st.block_name();
                         let opens_screen = matches!(
+                            clicked_name,
+                            "minecraft:grindstone"
+                                | "minecraft:cartography_table"
+                                | "minecraft:loom"
+                                | "minecraft:crafter"
+                        ) || matches!(
                             clicked_kind,
                             KIND_CHEST
                                 | KIND_BARREL
@@ -5888,6 +6317,7 @@ fn process_event(
                                     p.xp_total,
                                 ));
                             }
+                            sim.award_player_advancements(handle, |adv| adv.check_entity_killed(&mtype));
                         }
                     }
                 } else {
@@ -5969,7 +6399,8 @@ fn process_event(
                                 }
                                 let rm_bar = encode_play_boss_event_remove(duuid);
                                 let rm_dragon = encode_play_remove_entities(&[target_eid]);
-                                for (_, p) in sim.players.iter_mut() {
+                                let mut end_killers = Vec::new();
+                                for (ph, p) in sim.players.iter_mut() {
                                     let _ = p.tx.send(rm_bar.clone());
                                     if p.dimension == DimensionId::End {
                                         let _ = p.tx.send(rm_dragon.clone());
@@ -5984,7 +6415,13 @@ fn process_event(
                                             p.xp_level,
                                             p.xp_total,
                                         ));
+                                        end_killers.push(ph);
                                     }
+                                }
+                                for ph in end_killers {
+                                    sim.award_player_advancements(ph, |adv| {
+                                        adv.check_entity_killed("minecraft:ender_dragon")
+                                    });
                                 }
                             } else {
                                 let bpkt = encode_play_boss_event_update_progress(duuid, dprog);
@@ -6895,7 +7332,225 @@ fn process_event(
                 }
             }
             PlayExtra3Serverbound::RecipeBookSeenRecipe { .. } => {}
+            PlayExtra3Serverbound::PlaceRecipe {
+                container_id,
+                recipe_id,
+                use_max_items,
+            } => {
+                sim.handle_place_recipe(handle, container_id, recipe_id, use_max_items);
+            }
             _ => {}
+        },
+
+        TickEvent::Extra4Packet { handle, packet } => match packet {
+            PlayExtra4Serverbound::ChangeGameMode { gamemode } => {
+                let gm = gamemode.clamp(0, 3);
+                if let Some(p) = sim.players.get_mut(handle) {
+                    p.gamemode = gm;
+                    let _ = p.tx.send(encode_play_game_event(3, gm as f32));
+                    let _ = p.tx.send(abilities_packet_for_gamemode(gm));
+                }
+            }
+            PlayExtra4Serverbound::SetGameRule { entries } => {
+                let mut applied: Vec<(String, String)> = Vec::new();
+                for (key, val) in entries {
+                    if sim.world.gamerules.set_from_str(&key, &val).is_ok() {
+                        if let Some(canon) = crate::gamerules::GameRuleStore::canonical_name(&key) {
+                            if let Some(canon_val) = sim.world.gamerules.get_str(canon) {
+                                applied.push((format!("minecraft:{canon}"), canon_val));
+                            }
+                        }
+                    }
+                }
+                if !applied.is_empty() {
+                    let refs: Vec<(&str, &str)> =
+                        applied.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let pkt = encode_play_game_rule_values(&refs);
+                    for (_, p) in sim.players.iter() {
+                        let _ = p.tx.send(pkt.clone());
+                    }
+                }
+            }
+            PlayExtra4Serverbound::ClientInformation { view_distance, .. } => {
+                if let Some(p) = sim.players.get_mut(handle) {
+                    p.view_distance = (view_distance as i32).clamp(2, 32);
+                    stream_chunks_for_player(p, &mut sim.overworld_tickets);
+                }
+            }
+            PlayExtra4Serverbound::PlayerLoaded => {}
+            PlayExtra4Serverbound::PingRequest { time } => {
+                if let Some(p) = sim.players.get(handle) {
+                    let _ = p.tx.send(encode_play_pong_response(time));
+                }
+            }
+            PlayExtra4Serverbound::ContainerSlotStateChanged {
+                slot_id,
+                container_id,
+                new_state,
+            } => {
+                if let Some(p) = sim.players.get_mut(handle) {
+                    if let Some(OpenMenu::Workstation(ref mut ws)) = p.open_menu {
+                        if ws.container_id() == container_id {
+                            let packets = ws.handle_slot_state_changed(&p.inventory, slot_id, new_state);
+                            for pkt in packets {
+                                let _ = p.tx.send(pkt);
+                            }
+                        }
+                    }
+                }
+            }
+            PlayExtra4Serverbound::BundleItemSelected { .. } => {}
+            PlayExtra4Serverbound::BlockEntityTagQuery { transaction_id, pos } => {
+                let tag = sim.world.get_block_entity(pos).map(|be| {
+                    let mut c = match &be.kind {
+                        BlockEntityKind::Raw { id, nbt } => {
+                            let mut clone = nbt.clone();
+                            clone.insert("id", NbtTag::String(id.clone()));
+                            clone
+                        }
+                        other => {
+                            let id_str = match other {
+                                BlockEntityKind::Chest { .. } => "minecraft:chest",
+                                BlockEntityKind::Barrel { .. } => "minecraft:barrel",
+                                BlockEntityKind::Furnace { cook_kind, .. } => match *cook_kind {
+                                    1 => "minecraft:blast_furnace",
+                                    2 => "minecraft:smoker",
+                                    _ => "minecraft:furnace",
+                                },
+                                BlockEntityKind::Hopper { .. } => "minecraft:hopper",
+                                BlockEntityKind::BrewingStand { .. } => "minecraft:brewing_stand",
+                                BlockEntityKind::Dispenser { is_dropper: true, .. } => {
+                                    "minecraft:dropper"
+                                }
+                                BlockEntityKind::Dispenser { .. } => "minecraft:dispenser",
+                                BlockEntityKind::ShulkerBox { .. } => "minecraft:shulker_box",
+                                BlockEntityKind::Beacon { .. } => "minecraft:beacon",
+                                BlockEntityKind::Jukebox { .. } => "minecraft:jukebox",
+                                BlockEntityKind::Sign { .. } => "minecraft:sign",
+                                BlockEntityKind::Raw { .. } => unreachable!(),
+                            };
+                            let mut c = NbtCompound::new();
+                            c.insert("id", NbtTag::String(id_str.into()));
+                            c
+                        }
+                    };
+                    c.insert("x", NbtTag::Int(pos.x));
+                    c.insert("y", NbtTag::Int(pos.y));
+                    c.insert("z", NbtTag::Int(pos.z));
+                    c
+                });
+                if let Some(p) = sim.players.get(handle) {
+                    if let Ok(pkt) = encode_play_tag_query(transaction_id, tag.as_ref()) {
+                        let _ = p.tx.send(pkt);
+                    }
+                }
+            }
+            PlayExtra4Serverbound::EntityTagQuery {
+                transaction_id,
+                entity_id,
+            } => {
+                let tag = sim
+                    .players
+                    .iter()
+                    .find_map(|(_, pl)| {
+                        if pl.entity_id == entity_id {
+                            let mut c = NbtCompound::new();
+                            c.insert("id", NbtTag::String("minecraft:player".into()));
+                            c.insert(
+                                "Pos",
+                                NbtTag::List(vec![
+                                    NbtTag::Double(pl.pos.x),
+                                    NbtTag::Double(pl.pos.y),
+                                    NbtTag::Double(pl.pos.z),
+                                ]),
+                            );
+                            Some(c)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        sim.entities.iter().find_map(|(_, ent)| {
+                            if ent.entity_id == entity_id {
+                                let mut c = NbtCompound::new();
+                                let eid_name = match &ent.kind {
+                                    EntityKind::Mob { type_name, .. } => type_name.as_str(),
+                                    EntityKind::Item { .. } => "minecraft:item",
+                                    EntityKind::FallingBlock { .. } => "minecraft:falling_block",
+                                    EntityKind::Projectile { kind_name, .. } => kind_name.as_str(),
+                                };
+                                c.insert("id", NbtTag::String(eid_name.to_string()));
+                                c.insert(
+                                    "Pos",
+                                    NbtTag::List(vec![
+                                        NbtTag::Double(ent.pos.x),
+                                        NbtTag::Double(ent.pos.y),
+                                        NbtTag::Double(ent.pos.z),
+                                    ]),
+                                );
+                                Some(c)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                if let Some(p) = sim.players.get(handle) {
+                    if let Ok(pkt) = encode_play_tag_query(transaction_id, tag.as_ref()) {
+                        let _ = p.tx.send(pkt);
+                    }
+                }
+            }
+            PlayExtra4Serverbound::TeleportToEntity { uuid } => {
+                let dest = sim
+                    .players
+                    .iter()
+                    .find_map(|(_, pl)| if pl.profile.uuid == uuid { Some(pl.pos) } else { None })
+                    .or_else(|| {
+                        sim.entities
+                            .iter()
+                            .find_map(|(_, ent)| if ent.uuid == uuid { Some(ent.pos) } else { None })
+                    });
+                if let (Some(target_pos), Some(p)) = (dest, sim.players.get_mut(handle)) {
+                    if p.gamemode == 3 {
+                        p.pos = target_pos;
+                        let tp_id = p.next_teleport_id;
+                        p.next_teleport_id += 1;
+                        let _ = p.tx.send(encode_play_player_position(
+                            tp_id,
+                            target_pos,
+                            Vec3::ZERO,
+                            p.yaw,
+                            p.pitch,
+                            0,
+                        ));
+                    }
+                }
+            }
+            PlayExtra4Serverbound::SetJigsawBlock {
+                pos,
+                name,
+                target,
+                pool,
+                final_state,
+                joint,
+                selection_priority,
+                placement_priority,
+            } => {
+                if let Some(be) = sim.world.ensure_block_entity(pos) {
+                    let mut c = NbtCompound::new();
+                    c.insert("name", NbtTag::String(name));
+                    c.insert("target", NbtTag::String(target));
+                    c.insert("pool", NbtTag::String(pool));
+                    c.insert("final_state", NbtTag::String(final_state));
+                    c.insert("joint", NbtTag::String(joint));
+                    c.insert("selection_priority", NbtTag::Int(selection_priority));
+                    c.insert("placement_priority", NbtTag::Int(placement_priority));
+                    be.kind = BlockEntityKind::Raw {
+                        id: "minecraft:jigsaw".into(),
+                        nbt: c,
+                    };
+                }
+            }
         },
 
         TickEvent::Disconnect { handle } => {
@@ -7194,6 +7849,13 @@ async fn handle_connection(
                                             let _ = ctx.tick_tx.send(TickEvent::Extra3Packet {
                                                 handle: player_handle,
                                                 packet: e3,
+                                            });
+                                        } else if let Ok(Some(e4)) =
+                                            decode_play_extra4_serverbound(pid, body)
+                                        {
+                                            let _ = ctx.tick_tx.send(TickEvent::Extra4Packet {
+                                                handle: player_handle,
+                                                packet: e4,
                                             });
                                         }
                                     }

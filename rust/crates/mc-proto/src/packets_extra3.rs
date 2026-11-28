@@ -235,9 +235,18 @@ pub fn encode_play_update_advancements(
         }
         match &adv.display {
             Some(d) => {
+                let comp = |s: &str| {
+                    if let Some(key) = s.strip_prefix("translate:") {
+                        let mut c = mc_nbt::NbtCompound::new();
+                        c.insert("translate", mc_nbt::NbtTag::String(key.to_string()));
+                        mc_nbt::NbtTag::Compound(c)
+                    } else {
+                        text_component(s)
+                    }
+                };
                 w.write_bool(true);
-                w.write_nbt_network(&text_component(&d.title))?;
-                w.write_nbt_network(&text_component(&d.description))?;
+                w.write_nbt_network(&comp(&d.title))?;
+                w.write_nbt_network(&comp(&d.description))?;
                 // 26.3 ItemStackTemplate.STREAM_CODEC: item_id VarInt + count VarInt + 0 added + 0 removed
                 w.write_varint(d.icon_item_id);
                 w.write_varint(1);
@@ -534,6 +543,15 @@ pub fn encode_play_update_recipes(
     w.into_bytes()
 }
 
+/// `ClientboundPlaceGhostRecipePacket` (`minecraft:place_ghost_recipe`) taking `RecipeDisplayWire`.
+pub fn encode_play_place_ghost_recipe_wire(container_id: i32, display: &RecipeDisplayWire) -> Vec<u8> {
+    let mut w = PacketWriter::with_capacity(64);
+    w.write_varint(packet_ids::play::clientbound::PLACE_GHOST_RECIPE);
+    w.write_varint(container_id);
+    display.write_to(&mut w);
+    w.into_bytes()
+}
+
 // ======================== Serverbound Packets ========================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -571,6 +589,11 @@ pub enum PlayExtra3Serverbound {
     },
     RecipeBookSeenRecipe {
         recipe_id: i32,
+    },
+    PlaceRecipe {
+        container_id: i32,
+        recipe_id: i32,
+        use_max_items: bool,
     },
 }
 
@@ -632,6 +655,13 @@ pub fn decode_play_extra3_serverbound(
         packet_ids::play::serverbound::RECIPE_BOOK_SEEN_RECIPE => Ok(Some(
             PlayExtra3Serverbound::RecipeBookSeenRecipe {
                 recipe_id: r.read_varint()?,
+            },
+        )),
+        packet_ids::play::serverbound::PLACE_RECIPE => Ok(Some(
+            PlayExtra3Serverbound::PlaceRecipe {
+                container_id: r.read_varint()?,
+                recipe_id: r.read_varint()?,
+                use_max_items: r.read_bool()?,
             },
         )),
         _ => Ok(None),
@@ -716,6 +746,15 @@ pub fn encode_sb_recipe_book_seen_recipe(recipe_id: i32) -> Vec<u8> {
     let mut w = PacketWriter::with_capacity(8);
     w.write_varint(packet_ids::play::serverbound::RECIPE_BOOK_SEEN_RECIPE);
     w.write_varint(recipe_id);
+    w.into_bytes()
+}
+
+pub fn encode_sb_place_recipe(container_id: i32, recipe_id: i32, use_max_items: bool) -> Vec<u8> {
+    let mut w = PacketWriter::with_capacity(12);
+    w.write_varint(packet_ids::play::serverbound::PLACE_RECIPE);
+    w.write_varint(container_id);
+    w.write_varint(recipe_id);
+    w.write_bool(use_max_items);
     w.into_bytes()
 }
 
@@ -1030,6 +1069,30 @@ mod tests {
         assert_eq!(
             decode_frame(&sb_rb_seen).unwrap(),
             Some(PlayExtra3Serverbound::RecipeBookSeenRecipe { recipe_id: 42 })
+        );
+
+        let ghost = encode_play_place_ghost_recipe_wire(
+            1,
+            &RecipeDisplayWire::CraftingShapeless {
+                ingredients: vec![SlotDisplayWire::Item(oak_log_id)],
+                result: SlotDisplayWire::ItemStack {
+                    item_id: oak_planks_id,
+                    count: 4,
+                },
+                crafting_station: SlotDisplayWire::Item(craft_table_id),
+            },
+        );
+        assert_oracle_roundtrip("play", "clientbound", "minecraft:place_ghost_recipe", &ghost);
+
+        let sb_place = encode_sb_place_recipe(1, 7, true);
+        assert_oracle_roundtrip("play", "serverbound", "minecraft:place_recipe", &sb_place);
+        assert_eq!(
+            decode_frame(&sb_place).unwrap(),
+            Some(PlayExtra3Serverbound::PlaceRecipe {
+                container_id: 1,
+                recipe_id: 7,
+                use_max_items: true,
+            })
         );
     }
 }

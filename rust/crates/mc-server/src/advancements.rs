@@ -85,6 +85,385 @@ pub fn story_advancement_wire_tree() -> Vec<AdvancementWireEntry> {
         .collect()
 }
 
+// ============================================================================
+// Vanilla 5-Tab Datapack Loader + Reingold-Tilford `TreeNodePosition` Layout
+// ============================================================================
+
+struct TreeLayoutNode {
+    adv_idx: usize,
+    parent: Option<usize>,
+    prev_sibling: Option<usize>,
+    child_index: usize,
+    children: Vec<usize>,
+    ancestor: usize,
+    thread: Option<usize>,
+    x: i32,
+    y: f32,
+    mod_val: f32,
+    change: f32,
+    shift: f32,
+}
+
+fn next_or_thread(nodes: &[TreeLayoutNode], idx: usize) -> Option<usize> {
+    nodes[idx]
+        .thread
+        .or_else(|| nodes[idx].children.last().copied())
+}
+
+fn prev_or_thread(nodes: &[TreeLayoutNode], idx: usize) -> Option<usize> {
+    nodes[idx]
+        .thread
+        .or_else(|| nodes[idx].children.first().copied())
+}
+
+fn get_ancestor(
+    nodes: &[TreeLayoutNode],
+    node_idx: usize,
+    other_idx: usize,
+    default_ancestor: usize,
+) -> usize {
+    let cand = nodes[node_idx].ancestor;
+    if let Some(p) = nodes[other_idx].parent {
+        if nodes[p].children.contains(&cand) {
+            return cand;
+        }
+    }
+    default_ancestor
+}
+
+fn move_subtree(nodes: &mut [TreeLayoutNode], left_idx: usize, right_idx: usize, shift: f32) {
+    let subtrees = (nodes[right_idx].child_index as isize - nodes[left_idx].child_index as isize) as f32;
+    if subtrees != 0.0 {
+        nodes[right_idx].change -= shift / subtrees;
+        nodes[left_idx].change += shift / subtrees;
+    }
+    nodes[right_idx].shift += shift;
+    nodes[right_idx].y += shift;
+    nodes[right_idx].mod_val += shift;
+}
+
+fn execute_shifts(nodes: &mut [TreeLayoutNode], idx: usize) {
+    let mut shift = 0.0f32;
+    let mut change = 0.0f32;
+    let children = nodes[idx].children.clone();
+    for &c in children.iter().rev() {
+        nodes[c].y += shift;
+        nodes[c].mod_val += shift;
+        change += nodes[c].change;
+        shift += nodes[c].shift + change;
+    }
+}
+
+fn apportion(nodes: &mut [TreeLayoutNode], idx: usize, mut default_ancestor: usize) -> usize {
+    let Some(prev_sib) = nodes[idx].prev_sibling else {
+        return default_ancestor;
+    };
+    let mut vir = idx;
+    let mut vor = idx;
+    let mut vil = prev_sib;
+    let mut vol = nodes[nodes[idx].parent.unwrap()].children[0];
+    let mut sir = nodes[idx].mod_val;
+    let mut sor = nodes[idx].mod_val;
+    let mut sil = nodes[vil].mod_val;
+    let mut sol = nodes[vol].mod_val;
+
+    while let (Some(n_vil), Some(p_vir)) = (next_or_thread(nodes, vil), prev_or_thread(nodes, vir)) {
+        vil = n_vil;
+        vir = p_vir;
+        vol = prev_or_thread(nodes, vol).unwrap();
+        vor = next_or_thread(nodes, vor).unwrap();
+        nodes[vor].ancestor = idx;
+        let shift = (nodes[vil].y + sil) - (nodes[vir].y + sir) + 1.0;
+        if shift > 0.0 {
+            let anc = get_ancestor(nodes, vil, idx, default_ancestor);
+            move_subtree(nodes, anc, idx, shift);
+            sir += shift;
+            sor += shift;
+        }
+        sil += nodes[vil].mod_val;
+        sir += nodes[vir].mod_val;
+        sol += nodes[vol].mod_val;
+        sor += nodes[vor].mod_val;
+    }
+
+    if next_or_thread(nodes, vil).is_some() && next_or_thread(nodes, vor).is_none() {
+        nodes[vor].thread = next_or_thread(nodes, vil);
+        nodes[vor].mod_val += sil - sor;
+    } else {
+        if prev_or_thread(nodes, vir).is_some() && prev_or_thread(nodes, vol).is_none() {
+            nodes[vol].thread = prev_or_thread(nodes, vir);
+            nodes[vol].mod_val += sir - sol;
+        }
+        default_ancestor = idx;
+    }
+    default_ancestor
+}
+
+fn first_walk(nodes: &mut [TreeLayoutNode], idx: usize) {
+    let children = nodes[idx].children.clone();
+    if children.is_empty() {
+        if let Some(prev) = nodes[idx].prev_sibling {
+            nodes[idx].y = nodes[prev].y + 1.0;
+        } else {
+            nodes[idx].y = 0.0;
+        }
+    } else {
+        let mut default_ancestor = children[0];
+        for &c in &children {
+            first_walk(nodes, c);
+            default_ancestor = apportion(nodes, c, default_ancestor);
+        }
+        execute_shifts(nodes, idx);
+        let first_y = nodes[children[0]].y;
+        let last_y = nodes[*children.last().unwrap()].y;
+        let midpoint = (first_y + last_y) * 0.5;
+        if let Some(prev) = nodes[idx].prev_sibling {
+            nodes[idx].y = nodes[prev].y + 1.0;
+            nodes[idx].mod_val = nodes[idx].y - midpoint;
+        } else {
+            nodes[idx].y = midpoint;
+        }
+    }
+}
+
+fn second_walk(nodes: &mut [TreeLayoutNode], idx: usize, mod_sum: f32, depth: i32, mut min: f32) -> f32 {
+    nodes[idx].y += mod_sum;
+    nodes[idx].x = depth;
+    if nodes[idx].y < min {
+        min = nodes[idx].y;
+    }
+    let next_mod = mod_sum + nodes[idx].mod_val;
+    let children = nodes[idx].children.clone();
+    for c in children {
+        min = second_walk(nodes, c, next_mod, depth + 1, min);
+    }
+    min
+}
+
+fn third_walk(nodes: &mut [TreeLayoutNode], idx: usize, offset: f32) {
+    nodes[idx].y += offset;
+    let children = nodes[idx].children.clone();
+    for c in children {
+        third_walk(nodes, c, offset);
+    }
+}
+
+fn build_layout_subtree(
+    entries: &[AdvancementWireEntry],
+    children_map: &BTreeMap<usize, Vec<usize>>,
+    adv_idx: usize,
+    parent_layout_idx: Option<usize>,
+    prev_sibling: Option<usize>,
+    child_index: usize,
+    depth: i32,
+    nodes: &mut Vec<TreeLayoutNode>,
+) -> usize {
+    let my_idx = nodes.len();
+    nodes.push(TreeLayoutNode {
+        adv_idx,
+        parent: parent_layout_idx,
+        prev_sibling,
+        child_index,
+        children: Vec::new(),
+        ancestor: my_idx,
+        thread: None,
+        x: depth,
+        y: -1.0,
+        mod_val: 0.0,
+        change: 0.0,
+        shift: 0.0,
+    });
+    let mut prev_child: Option<usize> = None;
+    let mut child_cnt = 0usize;
+    if let Some(kids) = children_map.get(&adv_idx) {
+        for &kid in kids {
+            if entries[kid].display.is_some() {
+                child_cnt += 1;
+                let k_layout = build_layout_subtree(
+                    entries,
+                    children_map,
+                    kid,
+                    Some(my_idx),
+                    prev_child,
+                    child_cnt,
+                    depth + 1,
+                    nodes,
+                );
+                nodes[my_idx].children.push(k_layout);
+                prev_child = Some(k_layout);
+            }
+        }
+    }
+    my_idx
+}
+
+fn parse_adv_component(val: &Value) -> String {
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(key) = val.get("translate").and_then(|v| v.as_str()) {
+        return format!("translate:{key}");
+    }
+    if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
+        return txt.to_string();
+    }
+    String::new()
+}
+
+fn collect_advancement_jsons(base: &Path, cur: &Path, out: &mut Vec<(String, std::path::PathBuf)>) {
+    let Ok(rd) = fs::read_dir(cur) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_advancement_jsons(base, &path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            if let Ok(rel) = path.strip_prefix(base) {
+                let mut key = rel.to_string_lossy().replace('\\', "/");
+                if let Some(stripped) = key.strip_suffix(".json") {
+                    key = stripped.to_string();
+                }
+                out.push((format!("minecraft:{key}"), path));
+            }
+        }
+    }
+}
+
+/// Load and position all 5 vanilla advancement tabs (`story`, `nether`, `end`, `adventure`, `husbandry`)
+/// from `data_dir`, falling back cleanly to `story_advancement_wire_tree()` if no datapack exists.
+pub fn load_vanilla_advancement_trees(data_dir: &Path) -> Vec<AdvancementWireEntry> {
+    let adv_root = data_dir.join("minecraft").join("advancement");
+    let mut files = Vec::new();
+    for tab in ["story", "nether", "end", "adventure", "husbandry"] {
+        let dir = adv_root.join(tab);
+        if dir.is_dir() {
+            collect_advancement_jsons(&adv_root, &dir, &mut files);
+        }
+    }
+    if files.is_empty() {
+        return story_advancement_wire_tree();
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut entries = Vec::with_capacity(files.len());
+    for (id, path) in files {
+        let Ok(raw) = fs::read_to_string(&path) else { continue };
+        let Ok(json) = serde_json::from_str::<Value>(&raw) else { continue };
+
+        let parent = json.get("parent").and_then(|v| v.as_str()).map(str::to_string);
+        let display = json.get("display").and_then(|d| {
+            let icon_id = d
+                .get("icon")
+                .and_then(|i| i.get("id"))
+                .and_then(|v| v.as_str())
+                .and_then(item_by_name)
+                .map(|it| it.id as i32)
+                .unwrap_or(1);
+            let frame = match d.get("frame").and_then(|v| v.as_str()) {
+                Some("challenge") => AdvancementFrameType::Challenge,
+                Some("goal") => AdvancementFrameType::Goal,
+                _ => AdvancementFrameType::Task,
+            };
+            Some(AdvancementDisplayInfo {
+                title: d.get("title").map(parse_adv_component).unwrap_or_default(),
+                description: d
+                    .get("description")
+                    .map(parse_adv_component)
+                    .unwrap_or_default(),
+                icon_item_id: icon_id,
+                frame,
+                background: d
+                    .get("background")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                show_toast: d.get("show_toast").and_then(|v| v.as_bool()).unwrap_or(true),
+                hidden: d.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
+            })
+        });
+
+        let mut requirements: Vec<Vec<String>> = Vec::new();
+        if let Some(reqs) = json.get("requirements").and_then(|v| v.as_array()) {
+            for grp in reqs {
+                if let Some(arr) = grp.as_array() {
+                    let g: Vec<String> = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect();
+                    if !g.is_empty() {
+                        requirements.push(g);
+                    }
+                }
+            }
+        }
+        if requirements.is_empty() {
+            if let Some(crits) = json.get("criteria").and_then(|v| v.as_object()) {
+                for ck in crits.keys() {
+                    requirements.push(vec![ck.clone()]);
+                }
+            }
+        }
+        let sends_telemetry = json
+            .get("sends_telemetry_event")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        entries.push(AdvancementWireEntry {
+            id,
+            parent,
+            display,
+            requirements,
+            sends_telemetry,
+            x: 0.0,
+            y: 0.0,
+        });
+    }
+
+    // Topological sort (roots/parents before children) + TreeNodePosition layout
+    let id_to_raw_idx: BTreeMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.id.clone(), i))
+        .collect();
+    let mut children_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut roots = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if let Some(ref pid) = e.parent {
+            if let Some(&pidx) = id_to_raw_idx.get(pid) {
+                children_map.entry(pidx).or_default().push(i);
+                continue;
+            }
+        }
+        roots.push(i);
+    }
+
+    for &root_idx in &roots {
+        if entries[root_idx].display.is_some() {
+            let mut layout_nodes = Vec::new();
+            build_layout_subtree(
+                &entries,
+                &children_map,
+                root_idx,
+                None,
+                None,
+                1,
+                0,
+                &mut layout_nodes,
+            );
+            first_walk(&mut layout_nodes, 0);
+            let root_y = layout_nodes[0].y;
+            let min = second_walk(&mut layout_nodes, 0, 0.0, 0, root_y);
+            if min < 0.0 {
+                third_walk(&mut layout_nodes, 0, -min);
+            }
+            for ln in layout_nodes {
+                entries[ln.adv_idx].x = ln.x as f32;
+                entries[ln.adv_idx].y = ln.y;
+            }
+        }
+    }
+
+    entries
+}
+
 fn normalize_mc_id(raw: &str) -> String {
     if raw.contains(':') {
         raw.to_string()
@@ -281,6 +660,42 @@ impl PlayerAdvancements {
             "minecraft:enchanted_book" => {
                 &[("minecraft:story/enchant_item", "enchanted_item", "Enchanter")]
             }
+            "minecraft:ancient_debris" => &[
+                ("minecraft:nether/obtain_ancient_debris", "ancient_debris", "Hidden in the Depths"),
+            ],
+            "minecraft:netherite_helmet"
+            | "minecraft:netherite_chestplate"
+            | "minecraft:netherite_leggings"
+            | "minecraft:netherite_boots" => &[
+                ("minecraft:nether/netherite_armor", "netherite_armor", "Cover Me in Debris"),
+            ],
+            "minecraft:blaze_rod" => &[
+                ("minecraft:nether/obtain_blaze_rod", "blaze_rod", "Into Fire"),
+            ],
+            "minecraft:wither_skeleton_skull" => &[
+                ("minecraft:nether/get_wither_skull", "wither_skull", "Spooky Scary Skeleton"),
+            ],
+            "minecraft:nether_star" => &[
+                ("minecraft:nether/summon_wither", "summoned", "Withering Heights"),
+            ],
+            "minecraft:elytra" => &[
+                ("minecraft:end/elytra", "elytra", "Sky's the Limit"),
+            ],
+            "minecraft:dragon_egg" => &[
+                ("minecraft:end/dragon_egg", "dragon_egg", "The Next Generation"),
+            ],
+            "minecraft:dragon_breath" => &[
+                ("minecraft:end/dragon_breath", "dragon_breath", "You Need a Mint"),
+            ],
+            "minecraft:shulker_shell" => &[
+                ("minecraft:end/levitate", "levitated", "Great View From Up Here"),
+            ],
+            "minecraft:hay_block" => &[
+                ("minecraft:husbandry/plant_seed", "wheat", "A Seedy Place"),
+            ],
+            "minecraft:honey_bottle" => &[
+                ("minecraft:husbandry/safely_harvest_honey", "safely_harvest_honey", "Bee Our Guest"),
+            ],
             _ => &[],
         };
 
@@ -301,8 +716,83 @@ impl PlayerAdvancements {
         }
     }
 
-    /// Check and award vanilla dimension-entry advancements (`minecraft:story/enter_the_nether`,
-    /// `minecraft:story/enter_the_end`). Returns newly completed `(advancement_id, display_title)`.
+    /// Award entity-kill advancements (`adventure/root`, `adventure/kill_a_mob`, `end/kill_dragon`).
+    pub fn check_entity_killed(&mut self, entity_type: &str) -> Vec<(&'static str, &'static str)> {
+        let mut awarded = Vec::new();
+        let norm = normalize_mc_id(entity_type);
+        if self.grant_criterion("minecraft:adventure/root", "killed_something") {
+            awarded.push(("minecraft:adventure/root", "Adventure"));
+        }
+        if self.grant_criterion("minecraft:adventure/kill_a_mob", "killed_a_mob") {
+            awarded.push(("minecraft:adventure/kill_a_mob", "Monster Hunter"));
+        }
+        if norm == "minecraft:ender_dragon"
+            && self.grant_criterion("minecraft:end/kill_dragon", "killed_dragon")
+        {
+            awarded.push(("minecraft:end/kill_dragon", "Free the End"));
+        }
+        awarded
+    }
+
+    /// Award husbandry breeding advancement (`husbandry/root`, `husbandry/breed_an_animal`).
+    pub fn check_bred_animals(&mut self) -> Vec<(&'static str, &'static str)> {
+        let mut awarded = Vec::new();
+        if self.grant_criterion("minecraft:husbandry/root", "consumed_item") {
+            awarded.push(("minecraft:husbandry/root", "Husbandry"));
+        }
+        if self.grant_criterion("minecraft:husbandry/breed_an_animal", "bred") {
+            awarded.push(("minecraft:husbandry/breed_an_animal", "The Parrots and the Bats"));
+        }
+        awarded
+    }
+
+    /// Award husbandry taming advancement (`husbandry/tame_an_animal`).
+    pub fn check_tamed_animal(&mut self) -> Vec<(&'static str, &'static str)> {
+        let mut awarded = Vec::new();
+        if self.grant_criterion("minecraft:husbandry/tame_an_animal", "tamed_animal") {
+            awarded.push(("minecraft:husbandry/tame_an_animal", "Best Friends Forever"));
+        }
+        awarded
+    }
+
+    /// Award `adventure/sleep_in_bed`.
+    pub fn check_slept_in_bed(&mut self) -> Vec<(&'static str, &'static str)> {
+        let mut awarded = Vec::new();
+        if self.grant_criterion("minecraft:adventure/sleep_in_bed", "slept_in_bed") {
+            awarded.push(("minecraft:adventure/sleep_in_bed", "Sweet Dreams"));
+        }
+        awarded
+    }
+
+    /// Award `adventure/trade`.
+    pub fn check_traded_villager(&mut self) -> Vec<(&'static str, &'static str)> {
+        let mut awarded = Vec::new();
+        if self.grant_criterion("minecraft:adventure/trade", "traded") {
+            awarded.push(("minecraft:adventure/trade", "What a Deal!"));
+        }
+        awarded
+    }
+
+    /// Award `nether/brew_potion`.
+    pub fn check_brewed_potion(&mut self) -> Vec<(&'static str, &'static str)> {
+        let mut awarded = Vec::new();
+        if self.grant_criterion("minecraft:nether/brew_potion", "potion") {
+            awarded.push(("minecraft:nether/brew_potion", "Local Brewery"));
+        }
+        awarded
+    }
+
+    /// Award `adventure/totem_of_undying`.
+    pub fn check_used_totem(&mut self) -> Vec<(&'static str, &'static str)> {
+        let mut awarded = Vec::new();
+        if self.grant_criterion("minecraft:adventure/totem_of_undying", "used_totem") {
+            awarded.push(("minecraft:adventure/totem_of_undying", "Postmortal"));
+        }
+        awarded
+    }
+
+    /// Check and award vanilla dimension-entry advancements (`story/enter_the_nether`, `nether/root`,
+    /// `story/enter_the_end`, `end/root`). Returns newly completed `(advancement_id, display_title)`.
     pub fn check_dimension_entered(&mut self, dim: &str) -> Vec<(&'static str, &'static str)> {
         let mut awarded = Vec::new();
         match dim.trim().to_ascii_lowercase().as_str() {
@@ -310,10 +800,16 @@ impl PlayerAdvancements {
                 if self.grant_criterion("minecraft:story/enter_the_nether", "entered_nether") {
                     awarded.push(("minecraft:story/enter_the_nether", "We Need to Go Deeper"));
                 }
+                if self.grant_criterion("minecraft:nether/root", "entered_nether") {
+                    awarded.push(("minecraft:nether/root", "Nether"));
+                }
             }
             "minecraft:the_end" | "the_end" | "end" => {
                 if self.grant_criterion("minecraft:story/enter_the_end", "entered_end") {
                     awarded.push(("minecraft:story/enter_the_end", "The End?"));
+                }
+                if self.grant_criterion("minecraft:end/root", "entered_end") {
+                    awarded.push(("minecraft:end/root", "The End"));
                 }
             }
             _ => {}
@@ -398,18 +894,19 @@ impl PlayerAdvancements {
         Self::from_json_value(player_uuid, &val).unwrap_or_else(|_| Self::new(player_uuid))
     }
 
-    /// Encode `ClientboundUpdateAdvancementsPacket` syncing the vanilla story tree (`reset = true`
-    /// on join) and/or incremental advancement completion progress (`show_toasts = true` on unlock).
-    pub fn encode_sync_packet(&self, reset: bool, show_toasts: bool) -> Vec<u8> {
+    /// Encode `ClientboundUpdateAdvancementsPacket` syncing the given trees (`reset = true` on join)
+    /// and/or incremental advancement completion progress (`show_toasts = true` on unlock).
+    pub fn encode_sync_packet_with_trees(
+        &self,
+        trees: &[AdvancementWireEntry],
+        reset: bool,
+        show_toasts: bool,
+    ) -> Vec<u8> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(1_732_710_000_000);
-        let added = if reset {
-            story_advancement_wire_tree()
-        } else {
-            Vec::new()
-        };
+        let added = if reset { trees } else { &[] };
         let mut owned_crits: Vec<(&str, Vec<(&str, Option<i64>)>)> = Vec::new();
         for (adv_id, entry) in &self.entries {
             let mut crits = Vec::new();
@@ -424,8 +921,19 @@ impl PlayerAdvancements {
             .iter()
             .map(|(id, list)| (*id, list.as_slice()))
             .collect();
-        encode_play_update_advancements(reset, &added, &[], &progress_refs, show_toasts)
+        encode_play_update_advancements(reset, added, &[], &progress_refs, show_toasts)
             .unwrap_or_default()
+    }
+
+    /// Encode `ClientboundUpdateAdvancementsPacket` syncing the embedded story tree (`reset = true`
+    /// on join) and/or incremental advancement completion progress (`show_toasts = true` on unlock).
+    pub fn encode_sync_packet(&self, reset: bool, show_toasts: bool) -> Vec<u8> {
+        let tree = if reset {
+            story_advancement_wire_tree()
+        } else {
+            Vec::new()
+        };
+        self.encode_sync_packet_with_trees(&tree, reset, show_toasts)
     }
 }
 
@@ -479,12 +987,25 @@ mod tests {
 
         assert_eq!(
             adv.check_dimension_entered("minecraft:the_nether"),
-            vec![("minecraft:story/enter_the_nether", "We Need to Go Deeper")]
+            vec![
+                ("minecraft:story/enter_the_nether", "We Need to Go Deeper"),
+                ("minecraft:nether/root", "Nether"),
+            ]
         );
         assert_eq!(
             adv.check_dimension_entered("the_end"),
-            vec![("minecraft:story/enter_the_end", "The End?")]
+            vec![
+                ("minecraft:story/enter_the_end", "The End?"),
+                ("minecraft:end/root", "The End"),
+            ]
         );
+        assert!(!adv.check_entity_killed("minecraft:ender_dragon").is_empty());
+        assert!(!adv.check_bred_animals().is_empty());
+        assert!(!adv.check_tamed_animal().is_empty());
+        assert!(!adv.check_slept_in_bed().is_empty());
+        assert!(!adv.check_traded_villager().is_empty());
+        assert!(!adv.check_brewed_potion().is_empty());
+        assert!(!adv.check_used_totem().is_empty());
 
         assert!(adv.revoke("minecraft:story/mine_diamond"));
         assert!(!adv.has_done("minecraft:story/mine_diamond"));
@@ -531,5 +1052,33 @@ mod tests {
         let delta = adv.encode_sync_packet(false, true);
         assert!(!delta.is_empty());
         assert!(full.len() > delta.len());
+    }
+
+    #[test]
+    fn loads_all_five_vanilla_advancement_tabs_and_lays_out_trees() {
+        let data_dir = mc_oracle::OracleClient::repo_root()
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("data");
+        let trees = load_vanilla_advancement_trees(&data_dir);
+        assert!(trees.len() >= 110, "Expected all 5 vanilla tabs, got {}", trees.len());
+        for tab_root in [
+            "minecraft:story/root",
+            "minecraft:nether/root",
+            "minecraft:end/root",
+            "minecraft:adventure/root",
+            "minecraft:husbandry/root",
+        ] {
+            let root = trees.iter().find(|e| e.id == tab_root).expect("Missing tab root");
+            assert_eq!(root.x, 0.0);
+            assert!(root.y >= 0.0);
+        }
+        let pkt = PlayerAdvancements::new(Uuid::new_v4())
+            .encode_sync_packet_with_trees(&trees, true, false);
+        let (pt, _, reenc) =
+            mc_oracle::with_oracle(|o| o.packet_roundtrip("play", "clientbound", &pkt)).unwrap();
+        assert_eq!(pt, "minecraft:update_advancements");
+        assert_eq!(reenc.len(), pkt.len());
     }
 }

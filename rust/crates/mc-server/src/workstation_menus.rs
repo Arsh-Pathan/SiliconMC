@@ -17,7 +17,7 @@ use mc_data::gameplay_tables::{
     is_brewing_reagent, item_enchantability,
 };
 use mc_data::items::{item_by_id, item_by_name};
-use mc_data::recipes::menu_types;
+use mc_data::recipes::{match_crafting, menu_types};
 use mc_math::BlockPos;
 use mc_proto::{
     ItemCost, MerchantOffer, encode_play_container_set_content, encode_play_container_set_data,
@@ -25,10 +25,12 @@ use mc_proto::{
 };
 use mc_world::{
     BLAZE_POWDER_FUEL_CHARGES, BREWING_DURATION_TICKS, BlockWorld, BrewingStandState,
-    ContainerClickType, EnchantmentOffer, ItemStack, MerchantTradeOffer, PlayerInventory,
-    VillagerProfession, compute_anvil_output, compute_enchanting_offers, compute_smithing_output,
-    craft_smithing, craft_stonecutter, default_offers_for_profession, execute_trade,
-    item_custom_name, item_potion_id, pick_enchantments_for_offer, stonecutting_for_input,
+    ContainerClickType, CrafterState, EnchantmentOffer, ItemStack, MerchantTradeOffer,
+    PlayerInventory, VillagerProfession, compute_anvil_output, compute_cartography_output,
+    compute_enchanting_offers, compute_grindstone_output, compute_loom_output,
+    compute_smithing_output, craft_smithing, craft_stonecutter, default_offers_for_profession,
+    execute_trade, item_custom_name, item_potion_id, pick_enchantments_for_offer,
+    stonecutting_for_input,
 };
 use rand::RngCore;
 use std::ops::Range;
@@ -310,6 +312,26 @@ pub enum WorkstationMenu {
         selected_trade: i32,
         slots: [ItemStack; 3],
     },
+    Grindstone {
+        container_id: i32,
+        slots: [ItemStack; 3],
+        xp_reward: i32,
+    },
+    CartographyTable {
+        container_id: i32,
+        slots: [ItemStack; 3],
+    },
+    Loom {
+        container_id: i32,
+        slots: [ItemStack; 4],
+        selected_pattern: i32,
+    },
+    Crafter {
+        container_id: i32,
+        pos: BlockPos,
+        slots: [ItemStack; 10],
+        crafter: CrafterState,
+    },
 }
 
 impl WorkstationMenu {
@@ -391,6 +413,43 @@ impl WorkstationMenu {
         Self::new_merchant(container_id, villager_eid, profession, clamped_level, xp, offers)
     }
 
+    pub fn new_grindstone(container_id: i32) -> Self {
+        Self::Grindstone {
+            container_id,
+            slots: [ItemStack::EMPTY, ItemStack::EMPTY, ItemStack::EMPTY],
+            xp_reward: 0,
+        }
+    }
+
+    pub fn new_cartography(container_id: i32) -> Self {
+        Self::CartographyTable {
+            container_id,
+            slots: [ItemStack::EMPTY, ItemStack::EMPTY, ItemStack::EMPTY],
+        }
+    }
+
+    pub fn new_loom(container_id: i32) -> Self {
+        Self::Loom {
+            container_id,
+            slots: [
+                ItemStack::EMPTY,
+                ItemStack::EMPTY,
+                ItemStack::EMPTY,
+                ItemStack::EMPTY,
+            ],
+            selected_pattern: -1,
+        }
+    }
+
+    pub fn new_crafter(container_id: i32, pos: BlockPos) -> Self {
+        Self::Crafter {
+            container_id,
+            pos,
+            slots: std::array::from_fn(|_| ItemStack::EMPTY),
+            crafter: CrafterState::default(),
+        }
+    }
+
     #[inline]
     pub fn container_id(&self) -> i32 {
         match self {
@@ -399,7 +458,11 @@ impl WorkstationMenu {
             | Self::BrewingStand { container_id, .. }
             | Self::Smithing { container_id, .. }
             | Self::Stonecutter { container_id, .. }
-            | Self::Merchant { container_id, .. } => *container_id,
+            | Self::Merchant { container_id, .. }
+            | Self::Grindstone { container_id, .. }
+            | Self::CartographyTable { container_id, .. }
+            | Self::Loom { container_id, .. }
+            | Self::Crafter { container_id, .. } => *container_id,
         }
     }
 
@@ -408,8 +471,14 @@ impl WorkstationMenu {
         match self {
             Self::Enchanting { pos, .. }
             | Self::Anvil { pos, .. }
-            | Self::BrewingStand { pos, .. } => Some(*pos),
-            Self::Smithing { .. } | Self::Stonecutter { .. } | Self::Merchant { .. } => None,
+            | Self::BrewingStand { pos, .. }
+            | Self::Crafter { pos, .. } => Some(*pos),
+            Self::Smithing { .. }
+            | Self::Stonecutter { .. }
+            | Self::Merchant { .. }
+            | Self::Grindstone { .. }
+            | Self::CartographyTable { .. }
+            | Self::Loom { .. } => None,
         }
     }
 
@@ -422,6 +491,10 @@ impl WorkstationMenu {
             Self::Smithing { .. } => menu_types::SMITHING,
             Self::Stonecutter { .. } => menu_types::STONECUTTER,
             Self::Merchant { .. } => menu_types::MERCHANT,
+            Self::Grindstone { .. } => menu_types::GRINDSTONE,
+            Self::CartographyTable { .. } => menu_types::CARTOGRAPHY_TABLE,
+            Self::Loom { .. } => menu_types::LOOM,
+            Self::Crafter { .. } => menu_types::CRAFTER_3X3,
         }
     }
 
@@ -434,6 +507,10 @@ impl WorkstationMenu {
             Self::Smithing { .. } => "Upgrade Gear",
             Self::Stonecutter { .. } => "Stonecutter",
             Self::Merchant { profession, .. } => profession_title(*profession),
+            Self::Grindstone { .. } => "Repair & Disenchant",
+            Self::CartographyTable { .. } => "Cartography Table",
+            Self::Loom { .. } => "Loom",
+            Self::Crafter { .. } => "Crafter",
         }
     }
 
@@ -568,6 +645,50 @@ impl WorkstationMenu {
                     &flat,
                     &inv.carried,
                 ));
+            }
+            Self::Grindstone { slots, .. } | Self::CartographyTable { slots, .. } => {
+                let flat = assemble_flat_slots(slots, inv);
+                packets.push(encode_play_container_set_content(
+                    cid,
+                    inv.state_id,
+                    &flat,
+                    &inv.carried,
+                ));
+            }
+            Self::Loom {
+                slots,
+                selected_pattern,
+                ..
+            } => {
+                let flat = assemble_flat_slots(slots, inv);
+                packets.push(encode_play_container_set_content(
+                    cid,
+                    inv.state_id,
+                    &flat,
+                    &inv.carried,
+                ));
+                packets.push(encode_play_container_set_data(
+                    cid,
+                    0,
+                    *selected_pattern as i16,
+                ));
+            }
+            Self::Crafter { slots, crafter, .. } => {
+                let flat = assemble_flat_slots(slots, inv);
+                packets.push(encode_play_container_set_content(
+                    cid,
+                    inv.state_id,
+                    &flat,
+                    &inv.carried,
+                ));
+                for idx in 0..9 {
+                    packets.push(encode_play_container_set_data(
+                        cid,
+                        idx as i16,
+                        if crafter.is_disabled(idx) { 1 } else { 0 },
+                    ));
+                }
+                packets.push(encode_play_container_set_data(cid, 9, 0));
             }
         }
         packets
@@ -935,6 +1056,218 @@ impl WorkstationMenu {
                     slots[2] = compute_merchant_result(offers, *selected_trade, &slots[0], &slots[1]);
                 }
             }
+
+            Self::Grindstone {
+                slots, xp_reward, ..
+            } => {
+                let mut flat = assemble_flat_slots(slots, inv);
+                let top_count = 3;
+                let hotbar_start = top_count + 27;
+                if slot_num == 2 {
+                    handle_result_slot_click(
+                        &mut flat,
+                        &mut inv.carried,
+                        button,
+                        click_type,
+                        top_count,
+                        hotbar_start,
+                        is_creative,
+                        false,
+                        &mut outcome,
+                        xp_reward,
+                        |_, f| !f[2].is_empty(),
+                        |_, f| (!f[2].is_empty()).then(|| f[2].clone()),
+                        |xp, f, out| {
+                            if f[2].is_empty() {
+                                return None;
+                            }
+                            let taken = std::mem::take(&mut f[2]);
+                            if !is_creative && *xp > 0 {
+                                out.xp_level_delta += 1;
+                            }
+                            f[0] = ItemStack::EMPTY;
+                            f[1] = ItemStack::EMPTY;
+                            *xp = 0;
+                            Some(taken)
+                        },
+                    );
+                    slots.clone_from_slice(&flat[..top_count]);
+                    write_back_player_inv(inv, &flat[top_count..]);
+                } else {
+                    if let Some(dropped) = apply_slot_click(
+                        &mut flat,
+                        &mut inv.carried,
+                        slot_num,
+                        button,
+                        click_type,
+                        top_count,
+                        hotbar_start,
+                        Some(2),
+                        is_creative,
+                        |idx, _| idx != 2,
+                        |_, s| s.max_stack_size(),
+                        default_quick_move_2in,
+                    ) {
+                        outcome.dropped_items.push(dropped);
+                    }
+                    slots.clone_from_slice(&flat[..top_count]);
+                    write_back_player_inv(inv, &flat[top_count..]);
+                    let te = read_item_enchantments(&slots[0]);
+                    let be = read_item_enchantments(&slots[1]);
+                    match compute_grindstone_output(&slots[0], &slots[1], &te, &be) {
+                        Some((mut res, kept, xp)) => {
+                            write_item_enchantments(&mut res, &kept);
+                            slots[2] = res;
+                            *xp_reward = xp;
+                        }
+                        None => {
+                            slots[2] = ItemStack::EMPTY;
+                            *xp_reward = 0;
+                        }
+                    }
+                }
+            }
+
+            Self::CartographyTable { slots, .. } => {
+                let mut flat = assemble_flat_slots(slots, inv);
+                let top_count = 3;
+                let hotbar_start = top_count + 27;
+                if slot_num == 2 {
+                    let mut ctx = ();
+                    handle_result_slot_click(
+                        &mut flat,
+                        &mut inv.carried,
+                        button,
+                        click_type,
+                        top_count,
+                        hotbar_start,
+                        is_creative,
+                        true,
+                        &mut outcome,
+                        &mut ctx,
+                        |_, f| compute_cartography_output(&f[0], &f[1]).is_some(),
+                        |_, f| compute_cartography_output(&f[0], &f[1]),
+                        |_, f, _out| {
+                            let res = compute_cartography_output(&f[0], &f[1])?;
+                            shrink_stack(&mut f[0], 1);
+                            shrink_stack(&mut f[1], 1);
+                            f[2] = compute_cartography_output(&f[0], &f[1])
+                                .unwrap_or(ItemStack::EMPTY);
+                            Some(res)
+                        },
+                    );
+                    slots.clone_from_slice(&flat[..top_count]);
+                    write_back_player_inv(inv, &flat[top_count..]);
+                } else {
+                    if let Some(dropped) = apply_slot_click(
+                        &mut flat,
+                        &mut inv.carried,
+                        slot_num,
+                        button,
+                        click_type,
+                        top_count,
+                        hotbar_start,
+                        Some(2),
+                        is_creative,
+                        |idx, _| idx != 2,
+                        |_, s| s.max_stack_size(),
+                        default_quick_move_2in,
+                    ) {
+                        outcome.dropped_items.push(dropped);
+                    }
+                    slots.clone_from_slice(&flat[..top_count]);
+                    write_back_player_inv(inv, &flat[top_count..]);
+                    slots[2] = compute_cartography_output(&slots[0], &slots[1])
+                        .unwrap_or(ItemStack::EMPTY);
+                }
+            }
+
+            Self::Loom {
+                slots,
+                selected_pattern,
+                ..
+            } => {
+                let mut flat = assemble_flat_slots(slots, inv);
+                let top_count = 4;
+                let hotbar_start = top_count + 27;
+                if slot_num == 3 {
+                    handle_result_slot_click(
+                        &mut flat,
+                        &mut inv.carried,
+                        button,
+                        click_type,
+                        top_count,
+                        hotbar_start,
+                        is_creative,
+                        false,
+                        &mut outcome,
+                        selected_pattern,
+                        |sel, f| compute_loom_output(&f[0], &f[1], &f[2], *sel).is_some(),
+                        |sel, f| compute_loom_output(&f[0], &f[1], &f[2], *sel),
+                        |sel, f, _out| {
+                            let res = compute_loom_output(&f[0], &f[1], &f[2], *sel)?;
+                            shrink_stack(&mut f[0], 1);
+                            shrink_stack(&mut f[1], 1);
+                            f[3] = compute_loom_output(&f[0], &f[1], &f[2], *sel)
+                                .unwrap_or(ItemStack::EMPTY);
+                            Some(res)
+                        },
+                    );
+                    slots.clone_from_slice(&flat[..top_count]);
+                    write_back_player_inv(inv, &flat[top_count..]);
+                } else {
+                    if let Some(dropped) = apply_slot_click(
+                        &mut flat,
+                        &mut inv.carried,
+                        slot_num,
+                        button,
+                        click_type,
+                        top_count,
+                        hotbar_start,
+                        Some(3),
+                        is_creative,
+                        |idx, _| idx != 3,
+                        |_, s| s.max_stack_size(),
+                        default_quick_move_2in,
+                    ) {
+                        outcome.dropped_items.push(dropped);
+                    }
+                    slots.clone_from_slice(&flat[..top_count]);
+                    write_back_player_inv(inv, &flat[top_count..]);
+                    slots[3] = compute_loom_output(&slots[0], &slots[1], &slots[2], *selected_pattern)
+                        .unwrap_or(ItemStack::EMPTY);
+                }
+            }
+
+            Self::Crafter { slots, crafter, .. } => {
+                let mut flat = assemble_flat_slots(slots, inv);
+                let top_count = 10;
+                let hotbar_start = top_count + 27;
+                if (0..9).contains(&slot_num) && crafter.is_disabled(slot_num as usize) && flat[slot_num as usize].is_empty() {
+                    crafter.set_disabled(slot_num as usize, false);
+                } else if let Some(dropped) = apply_slot_click(
+                    &mut flat,
+                    &mut inv.carried,
+                    slot_num,
+                    button,
+                    click_type,
+                    top_count,
+                    hotbar_start,
+                    Some(9),
+                    is_creative,
+                    |idx, _| idx != 9,
+                    |_, s| s.max_stack_size(),
+                    default_quick_move_9in,
+                ) {
+                    outcome.dropped_items.push(dropped);
+                }
+                slots.clone_from_slice(&flat[..top_count]);
+                write_back_player_inv(inv, &flat[top_count..]);
+                let ids: Vec<u16> = slots[0..9].iter().map(|s| if s.is_empty() { 0 } else { s.item_id }).collect();
+                slots[9] = match_crafting(3, 3, &ids)
+                    .map(|(item_id, count)| ItemStack::new(item_id, count))
+                    .unwrap_or(ItemStack::EMPTY);
+            }
         }
 
         inv.next_state_id();
@@ -1034,6 +1367,20 @@ impl WorkstationMenu {
 
                 inv.next_state_id();
                 outcome.packets = self.sync_packets(inv);
+            }
+
+            Self::Loom {
+                slots,
+                selected_pattern,
+                ..
+            } => {
+                if button_id >= 0 {
+                    *selected_pattern = button_id;
+                    slots[3] = compute_loom_output(&slots[0], &slots[1], &slots[2], button_id)
+                        .unwrap_or(ItemStack::EMPTY);
+                    inv.next_state_id();
+                    outcome.packets = self.sync_packets(inv);
+                }
             }
 
             _ => {}
@@ -1165,8 +1512,62 @@ impl WorkstationMenu {
                 }
                 slots[2] = ItemStack::EMPTY;
             }
+            Self::Grindstone { slots, xp_reward, .. } => {
+                for s in &mut slots[0..2] {
+                    if !s.is_empty() {
+                        drops.push(std::mem::take(s));
+                    }
+                }
+                slots[2] = ItemStack::EMPTY;
+                *xp_reward = 0;
+            }
+            Self::CartographyTable { slots, .. } => {
+                for s in &mut slots[0..2] {
+                    if !s.is_empty() {
+                        drops.push(std::mem::take(s));
+                    }
+                }
+                slots[2] = ItemStack::EMPTY;
+            }
+            Self::Loom {
+                slots,
+                selected_pattern,
+                ..
+            } => {
+                for s in &mut slots[0..3] {
+                    if !s.is_empty() {
+                        drops.push(std::mem::take(s));
+                    }
+                }
+                slots[3] = ItemStack::EMPTY;
+                *selected_pattern = -1;
+            }
+            Self::Crafter { slots, .. } => {
+                for s in &mut slots[0..9] {
+                    if !s.is_empty() {
+                        drops.push(std::mem::take(s));
+                    }
+                }
+                slots[9] = ItemStack::EMPTY;
+            }
         }
         drops
+    }
+
+    /// Handle `ServerboundContainerSlotStateChangedPacket` for an open `Crafter`.
+    pub fn handle_slot_state_changed(
+        &mut self,
+        inv: &PlayerInventory,
+        slot_id: i32,
+        new_state: bool,
+    ) -> Vec<Vec<u8>> {
+        let Self::Crafter { crafter, .. } = self else {
+            return Vec::new();
+        };
+        if (0..9).contains(&slot_id) {
+            crafter.set_disabled(slot_id as usize, !new_state);
+        }
+        self.sync_packets(inv)
     }
 }
 
@@ -1761,6 +2162,41 @@ fn smithing_quick_move(slots: &mut [ItemStack], idx: usize, top_count: usize, ho
         } else {
             quick_move_player_internal(slots, &mut moving, idx, top_count, hotbar_start);
         }
+    }
+    slots[idx] = moving;
+}
+
+fn default_quick_move_2in(
+    slots: &mut [ItemStack],
+    idx: usize,
+    top_count: usize,
+    hotbar_start: usize,
+) {
+    let inv_end = hotbar_start + 9;
+    let mut moving = std::mem::take(&mut slots[idx]);
+    if idx < top_count.saturating_sub(1) {
+        move_into_range(slots, &mut moving, top_count..inv_end, false, None);
+    } else if idx >= top_count {
+        move_into_range(slots, &mut moving, 0..top_count.saturating_sub(1), false, None);
+        if !moving.is_empty() {
+            quick_move_player_internal(slots, &mut moving, idx, top_count, hotbar_start);
+        }
+    }
+    slots[idx] = moving;
+}
+
+fn default_quick_move_9in(
+    slots: &mut [ItemStack],
+    idx: usize,
+    top_count: usize,
+    hotbar_start: usize,
+) {
+    let inv_end = hotbar_start + 9;
+    let mut moving = std::mem::take(&mut slots[idx]);
+    if idx < 9 {
+        move_into_range(slots, &mut moving, top_count..inv_end, false, None);
+    } else if idx >= top_count {
+        quick_move_player_internal(slots, &mut moving, idx, top_count, hotbar_start);
     }
     slots[idx] = moving;
 }
@@ -2559,5 +2995,38 @@ mod tests {
         }
         let anvil_drops = anvil.close_drops();
         assert_eq!(anvil_drops.len(), 1);
+    }
+
+    #[test]
+    fn grindstone_cartography_loom_and_crafter_menus() {
+        let mut inv = PlayerInventory::new();
+        inv.slots[36] = ItemStack::from_name("minecraft:filled_map", 1).unwrap();
+        inv.slots[37] = ItemStack::from_name("minecraft:map", 1).unwrap();
+        let mut carto = WorkstationMenu::new_cartography(5);
+        carto.handle_click(&mut inv, 30, 0, ContainerClickType::QuickMove, 0, false);
+        carto.handle_click(&mut inv, 31, 0, ContainerClickType::QuickMove, 0, false);
+        if let WorkstationMenu::CartographyTable { slots, .. } = &carto {
+            assert_eq!(slots[2].count, 2);
+        }
+        carto.handle_click(&mut inv, 2, 0, ContainerClickType::Pickup, 0, false);
+        assert_eq!(inv.carried.count, 2);
+
+        let mut crafter = WorkstationMenu::new_crafter(6, BlockPos::new(0, 64, 0));
+        let pkts = crafter.handle_slot_state_changed(&inv, 3, false);
+        assert!(!pkts.is_empty());
+        if let WorkstationMenu::Crafter { crafter: c, .. } = &crafter {
+            assert!(c.is_disabled(3));
+        }
+
+        let mut loom = WorkstationMenu::new_loom(7);
+        inv.carried = ItemStack::EMPTY;
+        inv.slots[38] = ItemStack::from_name("minecraft:white_banner", 1).unwrap();
+        inv.slots[39] = ItemStack::from_name("minecraft:red_dye", 1).unwrap();
+        loom.handle_click(&mut inv, 33, 0, ContainerClickType::QuickMove, 0, false);
+        loom.handle_click(&mut inv, 34, 0, ContainerClickType::QuickMove, 0, false);
+        loom.handle_button_click(&mut inv, 2, 0, false);
+        if let WorkstationMenu::Loom { slots, .. } = &loom {
+            assert_eq!(slots[3].count, 1);
+        }
     }
 }

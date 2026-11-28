@@ -8,7 +8,10 @@ use mc_oracle::{OracleClient, with_oracle};
 use mc_proto::{
     BlockHitResult, ClientCommandAction, ClientIntent, Direction, FramedConnection,
     HandshakeIntention, HashedStack, InteractionHand, PacketReader, PacketWriter, PlayerActionType,
-    encode_sb_command_suggestion, encode_sb_edit_book, encode_sb_set_beacon,
+    encode_sb_block_entity_tag_query, encode_sb_change_game_mode, encode_sb_command_suggestion,
+    encode_sb_container_slot_state_changed, encode_sb_edit_book, encode_sb_place_recipe,
+    encode_sb_play_client_information, encode_sb_play_ping_request, encode_sb_player_loaded,
+    encode_sb_set_beacon, encode_sb_set_game_rule, encode_sb_set_jigsaw_block,
     encode_serverbound_attack, encode_serverbound_chat_command,
     encode_serverbound_client_command, encode_serverbound_container_click,
     encode_serverbound_container_close, encode_serverbound_interact,
@@ -313,6 +316,10 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
         "minecraft:set_default_spawn_position",
         "minecraft:game_event",
         "minecraft:set_chunk_cache_center",
+        "minecraft:tab_list",
+        "minecraft:update_recipes",
+        "minecraft:recipe_book_add",
+        "minecraft:update_advancements",
         "minecraft:chunk_batch_start",
         "minecraft:level_chunk_with_light",
         "minecraft:chunk_batch_finished",
@@ -2213,6 +2220,256 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     assert!(got_written_book_slot, "Expected EditBook to sign slot 36 into written_book");
     assert!(got_glide_meta, "Expected Elytra fall-flying SetEntityData byte(0, 0x80)");
     assert!(got_firework_motion, "Expected oracle-verified SetEntityMotion firework boost");
+
+    // 18. Wave 1 Parity Integration: Extra4 Play codecs, PlaceRecipe, Crafter, CartographyTable, TagQuery
+    c1.write_raw_packet(&encode_serverbound_move_pos(100.5, 50.0, 0.5))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_play_client_information("en_us", 6))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_player_loaded()).await.unwrap();
+    c1.write_raw_packet(&encode_sb_change_game_mode(0)).await.unwrap();
+    c1.write_raw_packet(&encode_sb_change_game_mode(1)).await.unwrap();
+    c1.write_raw_packet(&encode_sb_play_ping_request(777_123_456))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_set_game_rule(&[("keepInventory", "true")]))
+        .await
+        .unwrap();
+
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 101 50 0 crafting_table"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 102 50 0 crafter"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 103 50 0 cartography_table"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 104 50 0 jigsaw"))
+        .await
+        .unwrap();
+
+    let planks = ItemStack::from_name("minecraft:oak_planks", 8).unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(37, &planks))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(101, 50, 0),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        160,
+    ))
+    .await
+    .unwrap();
+
+    let mut crafting_cid: Option<i32> = None;
+    let mut got_pong = false;
+    let mut got_gamerule = false;
+    let mut got_gm_switch = false;
+    for _ in 0..1_000 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::PONG_RESPONSE {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:pong_response");
+            assert_eq!(reenc, raw);
+            assert_eq!(r.read_i64().unwrap(), 777_123_456);
+            got_pong = true;
+        } else if pid == packet_ids::play::clientbound::GAME_RULE_VALUES {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:game_rule_values");
+            assert_eq!(reenc, raw);
+            got_gamerule = true;
+        } else if pid == packet_ids::play::clientbound::GAME_EVENT {
+            if r.read_u8().unwrap_or(0) == 3 {
+                got_gm_switch = true;
+            }
+        } else if pid == packet_ids::play::clientbound::OPEN_SCREEN {
+            let cid = r.read_varint().unwrap();
+            let mtype = r.read_varint().unwrap();
+            if mtype == menu_types::CRAFTING {
+                crafting_cid = Some(cid);
+            }
+        }
+        if got_pong && got_gamerule && got_gm_switch && crafting_cid.is_some() {
+            break;
+        }
+    }
+    assert!(got_pong, "Expected oracle-verified PongResponse to Play PingRequest");
+    assert!(got_gamerule, "Expected oracle-verified GameRuleValues broadcast");
+    assert!(got_gm_switch, "Expected GameEvent after ChangeGameMode");
+    let craft_cid = crafting_cid.expect("Expected Crafting OpenScreen");
+
+    let planks_id = mc_data::items::item_by_name("minecraft:oak_planks").unwrap().id;
+    let craft_tbl_out = mc_data::items::item_by_name("minecraft:crafting_table").unwrap().id;
+    let ct_recipe_idx = mc_data::recipes::SHAPED_RECIPES
+        .iter()
+        .position(|r| r.result_item == craft_tbl_out && r.cells[0].matches(planks_id))
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_place_recipe(craft_cid, (ct_recipe_idx + 1) as i32, false))
+        .await
+        .unwrap();
+
+    let mut got_placed_recipe = false;
+    for _ in 0..500 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::CONTAINER_SET_CONTENT {
+            let cid = r.read_varint().unwrap();
+            let _sid = r.read_varint().unwrap();
+            let len = r.read_varint().unwrap();
+            if cid == craft_cid && len > 0 {
+                let cnt = r.read_varint().unwrap_or(0);
+                if cnt > 0 && r.read_varint().unwrap_or(0) == craft_tbl_out as i32 {
+                    got_placed_recipe = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(got_placed_recipe, "Expected PlaceRecipe to populate Crafting Table slot 0 with crafting_table");
+    c1.write_raw_packet(&encode_serverbound_container_close(craft_cid))
+        .await
+        .unwrap();
+
+    // Open Crafter, toggle slot 4 disabled via ContainerSlotStateChanged, verify ContainerSetData
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(102, 50, 0),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        161,
+    ))
+    .await
+    .unwrap();
+    let mut crafter_cid: Option<i32> = None;
+    for _ in 0..500 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        if r.read_varint().unwrap() == packet_ids::play::clientbound::OPEN_SCREEN {
+            let cid = r.read_varint().unwrap();
+            if r.read_varint().unwrap() == menu_types::CRAFTER_3X3 {
+                crafter_cid = Some(cid);
+                break;
+            }
+        }
+    }
+    let cr_cid = crafter_cid.expect("Expected Crafter OpenScreen");
+    c1.write_raw_packet(&encode_sb_container_slot_state_changed(4, cr_cid, false))
+        .await
+        .unwrap();
+    let mut got_slot_disabled = false;
+    for _ in 0..500 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        if r.read_varint().unwrap() == packet_ids::play::clientbound::CONTAINER_SET_DATA {
+            let cid = r.read_varint().unwrap();
+            let prop = r.read_i16().unwrap();
+            let val = r.read_i16().unwrap();
+            if cid == cr_cid && prop == 4 && val == 1 {
+                got_slot_disabled = true;
+                break;
+            }
+        }
+    }
+    assert!(got_slot_disabled, "Expected ContainerSetData(slot=4, val=1) on Crafter");
+    c1.write_raw_packet(&encode_serverbound_container_close(cr_cid))
+        .await
+        .unwrap();
+
+    // Open Cartography Table + SetJigsawBlock + BlockEntityTagQuery -> TagQuery
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(103, 50, 0),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        162,
+    ))
+    .await
+    .unwrap();
+    c1.write_raw_packet(&encode_sb_set_jigsaw_block(
+        BlockPos::new(104, 50, 0),
+        "silicon:start",
+        "minecraft:empty",
+        "minecraft:empty",
+        "minecraft:air",
+        "rollable",
+        0,
+        0,
+    ))
+    .await
+    .unwrap();
+    c1.write_raw_packet(&encode_sb_block_entity_tag_query(77, BlockPos::new(104, 50, 0)))
+        .await
+        .unwrap();
+    let mut got_cartography = false;
+    let mut got_tag_query = false;
+    for _ in 0..500 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::OPEN_SCREEN {
+            let cid = r.read_varint().unwrap();
+            if r.read_varint().unwrap() == menu_types::CARTOGRAPHY_TABLE {
+                got_cartography = true;
+                c1.write_raw_packet(&encode_serverbound_container_close(cid))
+                    .await
+                    .unwrap();
+            }
+        } else if pid == packet_ids::play::clientbound::TAG_QUERY {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:tag_query");
+            assert_eq!(reenc, raw);
+            assert_eq!(r.read_varint().unwrap(), 77);
+            got_tag_query = true;
+        }
+        if got_cartography && got_tag_query {
+            break;
+        }
+    }
+    assert!(got_cartography, "Expected Cartography Table OpenScreen");
+    assert!(got_tag_query, "Expected oracle-verified TagQuery response");
 
     let _ = shutdown_tx.send(());
     let _ = server_task.await;

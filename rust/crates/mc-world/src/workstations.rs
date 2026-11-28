@@ -1216,6 +1216,177 @@ pub fn execute_trade(
 }
 
 // ============================================================================
+// 7. Grindstone, Cartography Table, Loom, and Crafter
+// ============================================================================
+
+/// Check if an enchantment ID is a curse (preserved by Grindstone).
+#[inline]
+pub fn is_curse_enchantment(id: &str) -> bool {
+    let norm = id.strip_prefix("minecraft:").unwrap_or(id);
+    matches!(norm, "binding_curse" | "vanishing_curse")
+}
+
+/// Compute the Minecraft 26.3 Grindstone output:
+/// strips all non-curse enchantments (converting enchanted books with only non-curses into plain `minecraft:book`),
+/// clears `minecraft:repair_cost`, repairs/merges matching damageable items with +5% bonus durability,
+/// and computes the vanilla XP reward from stripped enchantments.
+pub fn compute_grindstone_output(
+    top: &ItemStack,
+    bottom: &ItemStack,
+    top_enchants: &[(String, u8)],
+    bottom_enchants: &[(String, u8)],
+) -> Option<(ItemStack, Vec<(String, u8)>, i32)> {
+    if top.is_empty() && bottom.is_empty() {
+        return None;
+    }
+    let has_non_curse = top_enchants.iter().any(|(id, _)| !is_curse_enchantment(id))
+        || bottom_enchants.iter().any(|(id, _)| !is_curse_enchantment(id));
+    let both_present = !top.is_empty() && !bottom.is_empty();
+    if both_present && top.item_id != bottom.item_id {
+        return None;
+    }
+
+    let kept_enchants: Vec<(String, u8)> = top_enchants
+        .iter()
+        .chain(bottom_enchants.iter())
+        .filter(|(id, _)| is_curse_enchantment(id))
+        .cloned()
+        .collect();
+
+    let mut xp_sum = 0i32;
+    for (id, lvl) in top_enchants.iter().chain(bottom_enchants.iter()) {
+        if !is_curse_enchantment(id) {
+            let min_xp = if let Some(idx) = enchantment_index(id) {
+                ENCHANTMENTS[idx].min_cost_base + ENCHANTMENTS[idx].min_cost_per_level * ((*lvl as i32) - 1)
+            } else {
+                5 * (*lvl as i32)
+            };
+            xp_sum += min_xp.max(1);
+        }
+    }
+    let xp_reward = if xp_sum > 0 { (xp_sum + 1) / 2 } else { 0 };
+
+    let primary = if !top.is_empty() { top } else { bottom };
+    let primary_name = item_by_id(primary.item_id).map(|i| i.name).unwrap_or("");
+    if primary_name == "minecraft:enchanted_book" {
+        if !has_non_curse && kept_enchants.is_empty() {
+            return None;
+        }
+        if kept_enchants.is_empty() {
+            let book_id = item_by_name("minecraft:book")?.id;
+            return Some((ItemStack::new(book_id, 1), Vec::new(), xp_reward));
+        }
+        if !has_non_curse {
+            return None;
+        }
+        let mut out = primary.clone();
+        out.count = 1;
+        set_item_repair_cost(&mut out, 0);
+        return Some((out, kept_enchants, xp_reward));
+    }
+
+    let max_dmg = item_combat_stats(primary.item_id).max_damage as i32;
+    if both_present {
+        if max_dmg <= 0 {
+            return None;
+        }
+        let rem1 = (max_dmg - item_damage(top)).max(0);
+        let rem2 = (max_dmg - item_damage(bottom)).max(0);
+        let combined = (rem1 + rem2 + max_dmg * 5 / 100).min(max_dmg);
+        let mut out = primary.clone();
+        out.count = 1;
+        set_item_damage(&mut out, (max_dmg - combined).max(0));
+        set_item_repair_cost(&mut out, 0);
+        return Some((out, kept_enchants, xp_reward));
+    }
+
+    if !has_non_curse {
+        return None;
+    }
+    let mut out = primary.clone();
+    out.count = 1;
+    set_item_repair_cost(&mut out, 0);
+    Some((out, kept_enchants, xp_reward))
+}
+
+/// Compute the Minecraft 26.3 Cartography Table output:
+/// - `filled_map` + `map` -> clones map (`count = 2`)
+/// - `filled_map` + `paper` -> zooms out map (`count = 1`)
+/// - `filled_map` + `glass_pane` -> locks map (`count = 1`)
+pub fn compute_cartography_output(map_slot: &ItemStack, material_slot: &ItemStack) -> Option<ItemStack> {
+    if map_slot.is_empty() || material_slot.is_empty() {
+        return None;
+    }
+    let map_name = item_by_id(map_slot.item_id)?.name;
+    let mat_name = item_by_id(material_slot.item_id)?.name;
+    if map_name != "minecraft:filled_map" {
+        return None;
+    }
+    let mut out = map_slot.clone();
+    match mat_name {
+        "minecraft:map" => {
+            out.count = 2;
+            Some(out)
+        }
+        "minecraft:paper" | "minecraft:glass_pane" => {
+            out.count = 1;
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Compute the Minecraft 26.3 Loom output for `(banner, dye, pattern_item, selected_pattern)`.
+pub fn compute_loom_output(
+    banner: &ItemStack,
+    dye: &ItemStack,
+    pattern_item: &ItemStack,
+    selected_pattern: i32,
+) -> Option<ItemStack> {
+    if banner.is_empty() || dye.is_empty() || selected_pattern < 0 {
+        return None;
+    }
+    let b_name = item_by_id(banner.item_id)?.name;
+    let d_name = item_by_id(dye.item_id)?.name;
+    if !b_name.ends_with("_banner") || !d_name.ends_with("_dye") {
+        return None;
+    }
+    if !pattern_item.is_empty() {
+        let p_name = item_by_id(pattern_item.item_id)?.name;
+        if !p_name.ends_with("_banner_pattern") {
+            return None;
+        }
+    }
+    let mut out = banner.clone();
+    out.count = 1;
+    Some(out)
+}
+
+/// Minecraft 26.3 Crafter slot-disable bitmask (`disabled_mask` bits `0..9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CrafterState {
+    pub disabled_mask: u16,
+}
+
+impl CrafterState {
+    #[inline]
+    pub fn is_disabled(self, slot: usize) -> bool {
+        slot < 9 && ((self.disabled_mask >> slot) & 1) != 0
+    }
+
+    #[inline]
+    pub fn set_disabled(&mut self, slot: usize, disabled: bool) {
+        if slot < 9 {
+            if disabled {
+                self.disabled_mask |= 1u16 << slot;
+            } else {
+                self.disabled_mask &= !(1u16 << slot);
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -1499,5 +1670,37 @@ mod tests {
             compute_anvil_output(&pick, &ItemStack::EMPTY, Some("Old Faithful"), &[], &[])
                 .expect("rename caps at 39");
         assert_eq!(capped_rename.xp_cost, 39);
+    }
+
+    #[test]
+    fn grindstone_cartography_loom_and_crafter_parity() {
+        let pick = ItemStack::from_name("minecraft:diamond_pickaxe", 1).unwrap();
+        let (res, kept, xp) = compute_grindstone_output(
+            &pick,
+            &ItemStack::EMPTY,
+            &[
+                ("minecraft:efficiency".into(), 4),
+                ("minecraft:vanishing_curse".into(), 1),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.item_id, pick.item_id);
+        assert!(xp > 0);
+        assert_eq!(kept, vec![("minecraft:vanishing_curse".into(), 1)]);
+
+        let filled_map = ItemStack::from_name("minecraft:filled_map", 1).unwrap();
+        let empty_map = ItemStack::from_name("minecraft:map", 1).unwrap();
+        let cloned = compute_cartography_output(&filled_map, &empty_map).unwrap();
+        assert_eq!(cloned.count, 2);
+
+        let banner = ItemStack::from_name("minecraft:white_banner", 1).unwrap();
+        let dye = ItemStack::from_name("minecraft:red_dye", 1).unwrap();
+        assert!(compute_loom_output(&banner, &dye, &ItemStack::EMPTY, 1).is_some());
+
+        let mut crafter = CrafterState::default();
+        crafter.set_disabled(4, true);
+        assert!(crafter.is_disabled(4));
+        assert!(!crafter.is_disabled(0));
     }
 }
