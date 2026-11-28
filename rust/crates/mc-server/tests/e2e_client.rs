@@ -2471,6 +2471,175 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     assert!(got_cartography, "Expected Cartography Table OpenScreen");
     assert!(got_tag_query, "Expected oracle-verified TagQuery response");
 
+    // 19. Wave 2 Parity Integration: EnderChest + BlockEvent, NoteBlock + Bell,
+    //     Water Bucket placement/pickup, Totem of Undying (EntityEvent 35 + Postmortal)
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 105 50 0 ender_chest"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 106 50 0 note_block"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 107 50 0 bell"))
+        .await
+        .unwrap();
+
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(105, 50, 0),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        170,
+    ))
+    .await
+    .unwrap();
+
+    let mut ender_cid: Option<i32> = None;
+    let mut got_ec_open_anim = false;
+    for _ in 0..500 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::OPEN_SCREEN {
+            let cid = r.read_varint().unwrap();
+            if r.read_varint().unwrap() == menu_types::GENERIC_9X3 {
+                ender_cid = Some(cid);
+            }
+        } else if pid == packet_ids::play::clientbound::BLOCK_EVENT {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:block_event");
+            assert_eq!(reenc, raw);
+            got_ec_open_anim = true;
+        }
+        if ender_cid.is_some() && got_ec_open_anim {
+            break;
+        }
+    }
+    let ec_cid = ender_cid.expect("Expected Ender Chest OpenScreen");
+    assert!(got_ec_open_anim, "Expected oracle-verified BlockEvent open animation on EnderChest");
+    c1.write_raw_packet(&encode_serverbound_container_close(ec_cid))
+        .await
+        .unwrap();
+
+    // Test Note Block + Bell BlockEvents & Sound
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(106, 50, 0),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        171,
+    ))
+    .await
+    .unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(107, 50, 0),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        172,
+    ))
+    .await
+    .unwrap();
+
+    // Give Water Bucket + Totem of Undying in Creative, switch to Survival, place & pickup water,
+    // then trigger lethal fall to test Totem of Undying saving life!
+    let water_bucket = ItemStack::from_name("minecraft:water_bucket", 1).unwrap();
+    let totem = ItemStack::from_name("minecraft:totem_of_undying", 1).unwrap();
+    c1.write_raw_packet(&encode_sb_set_carried_item(0)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &water_bucket))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(45, &totem))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_change_game_mode(0)).await.unwrap();
+
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(100, 49, 1),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        173,
+    ))
+    .await
+    .unwrap();
+    c1.write_raw_packet(&encode_sb_move_pos_air(100.5, 90.0, 0.5))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_move_pos(100.5, 50.0, 0.5))
+        .await
+        .unwrap();
+
+    let empty_bucket_id = mc_data::items::item_by_name("minecraft:bucket").unwrap().id;
+    let mut got_empty_bucket = false;
+    let mut got_totem_event = false;
+    let mut got_postmortal_adv = false;
+    let mut got_sound = false;
+    for _ in 0..1_000 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::CONTAINER_SET_SLOT {
+            let cid = r.read_i8().unwrap_or(0);
+            let _sid = r.read_varint().unwrap();
+            let slot = r.read_i16().unwrap();
+            let cnt = r.read_varint().unwrap_or(0);
+            if cid == 0 && slot == 36 && cnt > 0 && r.read_varint().unwrap_or(0) == empty_bucket_id as i32 {
+                got_empty_bucket = true;
+            }
+        } else if pid == packet_ids::play::clientbound::ENTITY_EVENT {
+            let _eid = r.read_i32().unwrap();
+            if r.read_i8().unwrap_or(0) == 35 {
+                got_totem_event = true;
+            }
+        } else if pid == packet_ids::play::clientbound::UPDATE_ADVANCEMENTS {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:update_advancements");
+            assert_eq!(reenc.len(), raw.len());
+            got_postmortal_adv = true;
+        } else if pid == packet_ids::play::clientbound::SOUND {
+            got_sound = true;
+        }
+        if got_empty_bucket && got_totem_event && got_postmortal_adv && got_sound {
+            break;
+        }
+    }
+    assert!(got_sound, "Expected Sound packet for NoteBlock/Bell");
+    assert!(got_empty_bucket, "Expected water_bucket placement to convert slot 36 into bucket");
+    assert!(got_totem_event, "Expected Totem EntityEvent(35) on lethal fall");
+    assert!(got_postmortal_adv, "Expected Postmortal UpdateAdvancements toast on Totem use");
+
     let _ = shutdown_tx.send(());
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(e2e_world);

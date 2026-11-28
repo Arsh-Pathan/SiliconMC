@@ -26,9 +26,9 @@ use anyhow::{Context, Result};
 use mc_data::block_behaviors::{
     KIND_ANVIL, KIND_BARREL, KIND_BEACON, KIND_BED, KIND_BLAST_FURNACE, KIND_BREWING_STAND,
     KIND_CHEST, KIND_CRAFTING_TABLE, KIND_DISPENSER, KIND_DROPPER, KIND_ENCHANTING_TABLE,
-    KIND_END_PORTAL, KIND_FURNACE, KIND_HOPPER, KIND_JUKEBOX, KIND_NETHER_PORTAL,
-    KIND_SHULKER_BOX, KIND_SIGN, KIND_SMITHING_TABLE, KIND_SMOKER, KIND_STONECUTTER,
-    block_behavior, resolve_placement,
+    KIND_END_PORTAL, KIND_FURNACE, KIND_HOPPER, KIND_JUKEBOX, KIND_LAVA, KIND_NETHER_PORTAL,
+    KIND_SHULKER_BOX, KIND_SIGN, KIND_SMITHING_TABLE, KIND_SMOKER, KIND_STONECUTTER, KIND_WATER,
+    LAVA_STATES, WATER_STATES, block_behavior, resolve_placement,
 };
 use mc_data::block_extra::{FIRE_STATE_ID, is_tnt};
 use mc_data::gameplay_tables::enchantment_by_id;
@@ -37,7 +37,7 @@ use mc_data::loot_and_tools::{block_loot, entity_loot, item_combat_stats};
 use mc_data::recipes::{block_entity_types, food_info, match_crafting, menu_types};
 use mc_data::{
     BlockStateId, ENTITY_TYPE_PLAYER_ID, LoadedDatapacks, PROTOCOL_VERSION, VERSION_NAME,
-    static_registry_protocol_id,
+    lookup_block_state_from_nbt, static_registry_protocol_id,
 };
 use mc_math::{BlockPos, ChunkPos, Vec3};
 use mc_nbt::{NbtCompound, NbtTag};
@@ -46,18 +46,19 @@ use mc_proto::{
     CommandSuggestionEntry, ConfigServerbound, Difficulty, DisplaySlot, EntityDataValue,
     EquipmentSlot, FramedConnection, GameProfile, HandshakeIntention, InteractionHand, KnownPack,
     LoginServerbound, ObjectiveMethod, ObjectiveRenderType, PackedRegistryEntry, PacketWriter,
-    PlayExtra2Serverbound, PlayExtra3Serverbound, PlayExtra4Serverbound, PlayExtraServerbound,
-    PlayLoginPacket, PlayRespawnPacket, PlayServerbound, PlayerActionType, PlayerTeamParams,
-    RecipeBookEntryWire, RecipeBookSettingsWire, RecipeDisplayWire, SlotDisplayWire, SoundSource,
-    StatusServerbound, SwingAnimationType, TeamCollisionRule, TeamColor, TeamVisibility,
-    animate_action, decode_play_extra2_serverbound, decode_play_extra3_serverbound,
-    decode_play_extra4_serverbound, encode_config_custom_payload_brand, encode_config_finish,
+    PlayExtra2Serverbound, PlayExtra3Serverbound, PlayExtra4Serverbound, PlayExtra5Serverbound,
+    PlayExtraServerbound, PlayLoginPacket, PlayRespawnPacket, PlayServerbound, PlayerActionType,
+    PlayerTeamParams, RecipeBookEntryWire, RecipeBookSettingsWire, RecipeDisplayWire,
+    SlotDisplayWire, SoundSource, StatusServerbound, SwingAnimationType, TeamCollisionRule,
+    TeamColor, TeamVisibility, animate_action, decode_play_extra2_serverbound,
+    decode_play_extra3_serverbound, decode_play_extra4_serverbound,
+    decode_play_extra5_serverbound, encode_config_custom_payload_brand, encode_config_finish,
     encode_config_registry_data, encode_config_select_known_packs,
     encode_config_update_enabled_features, encode_config_update_tags_raw,
     encode_login_compression, encode_login_disconnect, encode_login_finished, encode_login_hello,
     encode_play_add_entity, encode_play_animate, encode_play_block_changed_ack,
-    encode_play_block_entity_data, encode_play_block_update, encode_play_boss_event_add,
-    encode_play_boss_event_remove, encode_play_boss_event_update_name,
+    encode_play_block_entity_data, encode_play_block_event, encode_play_block_update,
+    encode_play_boss_event_add, encode_play_boss_event_remove, encode_play_boss_event_update_name,
     encode_play_boss_event_update_progress, encode_play_boss_event_update_style,
     encode_play_change_difficulty, encode_play_chunk_batch_finished, encode_play_chunk_batch_start,
     encode_play_clear_titles, encode_play_command_suggestions, encode_play_container_close,
@@ -67,11 +68,12 @@ use mc_proto::{
     encode_play_game_event, encode_play_game_rule_values, encode_play_hurt_animation,
     encode_play_initialize_border, encode_play_keep_alive, encode_play_level_chunk_with_light,
     encode_play_level_event, encode_play_light_update, encode_play_open_screen,
-    encode_play_open_sign_editor, encode_play_place_ghost_recipe_wire, encode_play_player_abilities,
-    encode_play_player_combat_kill, encode_play_player_info_add, encode_play_player_info_remove,
-    encode_play_player_position, encode_play_pong_response, encode_play_recipe_book_add,
-    encode_play_recipe_book_settings, encode_play_remove_entities, encode_play_remove_mob_effect,
-    encode_play_reset_score, encode_play_select_advancements_tab, encode_play_set_action_bar_text,
+    encode_play_open_sign_editor, encode_play_place_ghost_recipe_wire,
+    encode_play_player_abilities, encode_play_player_combat_kill, encode_play_player_info_add,
+    encode_play_player_info_remove, encode_play_player_position,
+    encode_play_pong_response, encode_play_recipe_book_add, encode_play_recipe_book_settings,
+    encode_play_remove_entities, encode_play_remove_mob_effect, encode_play_reset_score,
+    encode_play_select_advancements_tab, encode_play_set_action_bar_text,
     encode_play_set_border_size, encode_play_set_chunk_cache_center, encode_play_set_default_spawn,
     encode_play_set_display_objective, encode_play_set_entity_data,
     encode_play_set_entity_motion, encode_play_set_equipment, encode_play_set_experience,
@@ -80,11 +82,11 @@ use mc_proto::{
     encode_play_set_player_team_join, encode_play_set_player_team_leave,
     encode_play_set_player_team_remove, encode_play_set_score, encode_play_set_subtitle_text,
     encode_play_set_time, encode_play_set_title_text, encode_play_set_titles_animation,
-    encode_play_stop_sound, encode_play_swing_animation, encode_play_system_chat,
-    encode_play_tab_list, encode_play_tag_query, encode_play_take_item_entity,
-    encode_play_update_mob_effect, encode_play_update_recipes, encode_status_pong,
-    encode_status_response, offline_player_uuid, player_command_action, player_input_flags,
-    text_component,
+    encode_play_sound, encode_play_stop_sound, encode_play_swing_animation,
+    encode_play_system_chat, encode_play_tab_list, encode_play_tag_query,
+    encode_play_take_item_entity, encode_play_update_mob_effect, encode_play_update_recipes,
+    encode_status_pong, encode_status_response, offline_player_uuid, player_command_action,
+    player_input_flags, text_component,
 };
 use mc_world::{
     Arena, BED_EXPLOSION_POWER, BedInteractResult, BlockEntityKind, BlockWorld,
@@ -95,10 +97,10 @@ use mc_world::{
     build_end_spike_blocks, build_exit_portal_blocks, compute_and_apply_explosion,
     compute_end_spikes, compute_entity_explosion_knockback, create_nether_portal_frame,
     dispense_from_slots, dispenser_facing, execute_scheduled_tick, facing_offset,
-    find_nearby_nether_portal, interact_block, is_container_block, lookup_music_disc,
-    propagate_neighbor_updates, run_chunk_random_ticks, scale_portal_coords,
-    shulker_box_may_place, trigger_pressure_plate, try_detect_wither_pattern,
-    try_ignite_nether_portal,
+    find_nearby_nether_portal, fluid::schedule_adjacent_fluids, interact_block, is_container_block,
+    item_damage, lookup_music_disc, propagate_neighbor_updates, run_chunk_random_ticks,
+    scale_portal_coords, set_item_damage, shulker_box_may_place, trigger_pressure_plate,
+    try_detect_wither_pattern, try_ignite_nether_portal,
 };
 use mc_worldgen::{assemble_jigsaw_structure, place_assembled_jigsaw};
 use rand::RngCore;
@@ -115,6 +117,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 enum OpenMenu {
     Chest { container_id: i32, pos: BlockPos },
+    EnderChest { container_id: i32, pos: BlockPos },
     Barrel { container_id: i32, pos: BlockPos },
     ShulkerBox { container_id: i32, pos: BlockPos },
     Furnace { container_id: i32, pos: BlockPos },
@@ -129,6 +132,7 @@ impl OpenMenu {
     fn container_id(&self) -> i32 {
         match self {
             Self::Chest { container_id, .. }
+            | Self::EnderChest { container_id, .. }
             | Self::Barrel { container_id, .. }
             | Self::ShulkerBox { container_id, .. }
             | Self::Furnace { container_id, .. }
@@ -143,6 +147,7 @@ impl OpenMenu {
     fn block_pos(&self) -> Option<BlockPos> {
         match self {
             Self::Chest { pos, .. }
+            | Self::EnderChest { pos, .. }
             | Self::Barrel { pos, .. }
             | Self::ShulkerBox { pos, .. }
             | Self::Furnace { pos, .. }
@@ -201,6 +206,7 @@ struct PlayerEntity {
     max_unacknowledged_batches: u32,
     view_distance: i32,
     inventory: PlayerInventory,
+    ender_chest: Vec<ItemStack>,
     next_teleport_id: i32,
     next_container_id: i32,
     open_menu: Option<OpenMenu>,
@@ -224,6 +230,7 @@ impl PlayerEntity {
             xp_total: self.xp_total,
             selected_hotbar: self.inventory.selected_hotbar,
             slots: self.inventory.slots.clone(),
+            ender_items: self.ender_chest.clone(),
         }
     }
 }
@@ -260,6 +267,10 @@ enum TickEvent {
     Extra4Packet {
         handle: PlayerHandle,
         packet: PlayExtra4Serverbound,
+    },
+    Extra5Packet {
+        handle: PlayerHandle,
+        packet: PlayExtra5Serverbound,
     },
     Disconnect {
         handle: PlayerHandle,
@@ -1966,6 +1977,43 @@ impl SimState {
         }
     }
 
+    fn apply_item_durability(stack: &mut ItemStack, uses: i32, seed: u64) -> bool {
+        if stack.is_empty() || uses <= 0 {
+            return false;
+        }
+        let max_dmg = item_combat_stats(stack.item_id).max_damage as i32;
+        if max_dmg <= 0 {
+            return false;
+        }
+        let enchants = read_item_enchantments(stack);
+        let unbreaking = enchants
+            .iter()
+            .find(|(n, _)| n == "minecraft:unbreaking")
+            .map(|(_, l)| *l as u64)
+            .unwrap_or(0);
+        let mut applied = 0i32;
+        for i in 0..uses as u64 {
+            let h = seed
+                .wrapping_add(i)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(0x9E37_79B9_7F4A_7C15);
+            if unbreaking == 0 || (h % (unbreaking + 1)) == 0 {
+                applied += 1;
+            }
+        }
+        if applied == 0 {
+            return false;
+        }
+        let new_dmg = item_damage(stack) + applied;
+        if new_dmg >= max_dmg {
+            *stack = ItemStack::EMPTY;
+            true
+        } else {
+            set_item_damage(stack, new_dmg);
+            false
+        }
+    }
+
     fn give_player_effect(
         &mut self,
         handle: PlayerHandle,
@@ -3033,6 +3081,7 @@ impl SimState {
                 let be = self.world.get_block_entity(*pos)?;
                 be.items_slice()?.to_vec()
             }
+            OpenMenu::EnderChest { .. } => p.ender_chest.clone(),
             OpenMenu::Beacon { payment, .. } => vec![payment.clone()],
             OpenMenu::CraftingTable { slots, .. } => slots.clone(),
             OpenMenu::Workstation(WorkstationMenu::BrewingStand { pos, .. }) => {
@@ -3171,19 +3220,23 @@ impl SimState {
             return true;
         }
 
-        let (menu_type, title, is_be) = match kind {
-            KIND_CHEST => (menu_types::GENERIC_9X3, "Chest", true),
-            KIND_BARREL => (menu_types::GENERIC_9X3, "Barrel", true),
-            KIND_SHULKER_BOX => (menu_types::SHULKER_BOX, "Shulker Box", true),
-            KIND_FURNACE => (menu_types::FURNACE, "Furnace", true),
-            KIND_BLAST_FURNACE => (menu_types::BLAST_FURNACE, "Blast Furnace", true),
-            KIND_SMOKER => (menu_types::SMOKER, "Smoker", true),
-            KIND_HOPPER => (menu_types::HOPPER, "Item Hopper", true),
-            KIND_DISPENSER => (menu_types::GENERIC_3X3, "Dispenser", true),
-            KIND_DROPPER => (menu_types::GENERIC_3X3, "Dropper", true),
-            KIND_BEACON => (menu_types::BEACON, "Beacon", true),
-            KIND_CRAFTING_TABLE => (menu_types::CRAFTING, "Crafting", false),
-            _ => return false,
+        let (menu_type, title, is_be) = if bname == "minecraft:ender_chest" {
+            (menu_types::GENERIC_9X3, "Ender Chest", false)
+        } else {
+            match kind {
+                KIND_CHEST => (menu_types::GENERIC_9X3, "Chest", true),
+                KIND_BARREL => (menu_types::GENERIC_9X3, "Barrel", true),
+                KIND_SHULKER_BOX => (menu_types::SHULKER_BOX, "Shulker Box", true),
+                KIND_FURNACE => (menu_types::FURNACE, "Furnace", true),
+                KIND_BLAST_FURNACE => (menu_types::BLAST_FURNACE, "Blast Furnace", true),
+                KIND_SMOKER => (menu_types::SMOKER, "Smoker", true),
+                KIND_HOPPER => (menu_types::HOPPER, "Item Hopper", true),
+                KIND_DISPENSER => (menu_types::GENERIC_3X3, "Dispenser", true),
+                KIND_DROPPER => (menu_types::GENERIC_3X3, "Dropper", true),
+                KIND_BEACON => (menu_types::BEACON, "Beacon", true),
+                KIND_CRAFTING_TABLE => (menu_types::CRAFTING, "Crafting", false),
+                _ => return false,
+            }
         };
 
         let mut furnace_data: Option<[i16; 4]> = None;
@@ -3225,40 +3278,47 @@ impl SimState {
             };
             let id = p.next_container_id;
             p.next_container_id = (p.next_container_id % 100) + 1;
-            let menu = match kind {
-                KIND_CHEST => OpenMenu::Chest {
+            let menu = if bname == "minecraft:ender_chest" {
+                OpenMenu::EnderChest {
                     container_id: id,
                     pos,
-                },
-                KIND_BARREL => OpenMenu::Barrel {
-                    container_id: id,
-                    pos,
-                },
-                KIND_SHULKER_BOX => OpenMenu::ShulkerBox {
-                    container_id: id,
-                    pos,
-                },
-                KIND_FURNACE | KIND_BLAST_FURNACE | KIND_SMOKER => OpenMenu::Furnace {
-                    container_id: id,
-                    pos,
-                },
-                KIND_HOPPER => OpenMenu::Hopper {
-                    container_id: id,
-                    pos,
-                },
-                KIND_DISPENSER | KIND_DROPPER => OpenMenu::Dispenser {
-                    container_id: id,
-                    pos,
-                },
-                KIND_BEACON => OpenMenu::Beacon {
-                    container_id: id,
-                    pos,
-                    payment: ItemStack::EMPTY,
-                },
-                _ => OpenMenu::CraftingTable {
-                    container_id: id,
-                    slots: vec![ItemStack::EMPTY; 10],
-                },
+                }
+            } else {
+                match kind {
+                    KIND_CHEST => OpenMenu::Chest {
+                        container_id: id,
+                        pos,
+                    },
+                    KIND_BARREL => OpenMenu::Barrel {
+                        container_id: id,
+                        pos,
+                    },
+                    KIND_SHULKER_BOX => OpenMenu::ShulkerBox {
+                        container_id: id,
+                        pos,
+                    },
+                    KIND_FURNACE | KIND_BLAST_FURNACE | KIND_SMOKER => OpenMenu::Furnace {
+                        container_id: id,
+                        pos,
+                    },
+                    KIND_HOPPER => OpenMenu::Hopper {
+                        container_id: id,
+                        pos,
+                    },
+                    KIND_DISPENSER | KIND_DROPPER => OpenMenu::Dispenser {
+                        container_id: id,
+                        pos,
+                    },
+                    KIND_BEACON => OpenMenu::Beacon {
+                        container_id: id,
+                        pos,
+                        payment: ItemStack::EMPTY,
+                    },
+                    _ => OpenMenu::CraftingTable {
+                        container_id: id,
+                        slots: vec![ItemStack::EMPTY; 10],
+                    },
+                }
             };
             p.open_menu = Some(menu);
             id
@@ -3294,6 +3354,16 @@ impl SimState {
             if let Some(data) = beacon_data {
                 for (i, &v) in data.iter().enumerate() {
                     let _ = p.tx.send(encode_play_container_set_data(cid, i as i16, v));
+                }
+            }
+        }
+        if matches!(bname, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:ender_chest")
+            || kind == KIND_SHULKER_BOX
+        {
+            if let Some(bid) = static_registry_protocol_id("minecraft:block", bname) {
+                let pkt = encode_play_block_event(pos, 1, 1, bid);
+                for (_, other) in self.players.iter() {
+                    let _ = other.tx.send(pkt.clone());
                 }
             }
         }
@@ -3438,6 +3508,7 @@ impl SimState {
                         OpenMenu::Chest { pos, .. }
                         | OpenMenu::Barrel { pos, .. }
                         | OpenMenu::ShulkerBox { pos, .. } => (27, None, 54, Some(*pos)),
+                        OpenMenu::EnderChest { .. } => (27, None, 54, None),
                         OpenMenu::Furnace { pos, .. } => (3, None, 30, Some(*pos)),
                         OpenMenu::Hopper { pos, .. } => (5, None, 32, Some(*pos)),
                         OpenMenu::Dispenser { pos, .. } => (9, None, 36, Some(*pos)),
@@ -3490,9 +3561,13 @@ impl SimState {
                             .dropped
                         };
 
-                        // Write back top slots to BlockEntity, Beacon payment, or CraftingTable
+                        // Write back top slots to EnderChest, BlockEntity, Beacon payment, or CraftingTable
                         if let OpenMenu::Beacon { ref mut payment, .. } = menu {
                             *payment = flat[0].clone();
+                        } else if matches!(menu, OpenMenu::EnderChest { .. }) {
+                            if let Some(p) = self.players.get_mut(handle) {
+                                p.ender_chest.clone_from_slice(&flat[..top_count]);
+                            }
                         } else if let Some(bp) = block_pos {
                             if let Some(be) = self.world.get_block_entity_mut(bp) {
                                 if let Some(be_slots) = be.items_slice_mut() {
@@ -3542,6 +3617,7 @@ impl SimState {
 
     fn handle_container_close(&mut self, handle: PlayerHandle, container_id: i32) {
         let mut to_return: Vec<ItemStack> = Vec::new();
+        let mut closed_anim_pos: Option<BlockPos> = None;
         if let Some(p) = self.players.get_mut(handle) {
             if container_id == 0 {
                 // Return any items in 2x2 crafting grid (slots 1..=4)
@@ -3553,6 +3629,11 @@ impl SimState {
                 p.inventory.slots[0] = ItemStack::EMPTY;
             } else if let Some(menu) = p.open_menu.take() {
                 match menu {
+                    OpenMenu::Chest { pos, .. }
+                    | OpenMenu::EnderChest { pos, .. }
+                    | OpenMenu::ShulkerBox { pos, .. } => {
+                        closed_anim_pos = Some(pos);
+                    }
                     OpenMenu::CraftingTable { slots, .. } => {
                         for item in slots.into_iter().skip(1) {
                             if !item.is_empty() {
@@ -3585,6 +3666,21 @@ impl SimState {
                     &p.inventory.slots,
                     &p.inventory.carried,
                 ));
+            }
+        }
+        if let Some(cpos) = closed_anim_pos {
+            let open_cnt = self
+                .players
+                .iter()
+                .filter(|(_, p)| p.open_menu.as_ref().and_then(|m| m.block_pos()) == Some(cpos))
+                .count()
+                .min(255) as u8;
+            let bname = self.world.get_block(cpos).block_name();
+            if let Some(bid) = static_registry_protocol_id("minecraft:block", bname) {
+                let pkt = encode_play_block_event(cpos, 1, open_cnt, bid);
+                for (_, other) in self.players.iter() {
+                    let _ = other.tx.send(pkt.clone());
+                }
             }
         }
     }
@@ -3935,13 +4031,19 @@ impl SimState {
         let keep_inv = self.world.gamerules.keep_inventory();
         let immediate_respawn = self.world.gamerules.immediate_respawn();
         let mut hurt_pkt = None;
+        let mut totem_used = false;
+        let mut totem_eid = 0i32;
         let mut death_info: Option<(i32, String, Vec3, Vec<ItemStack>)> = None;
 
         if let Some(p) = self.players.get_mut(handle) {
             if p.dead || p.gamemode != 0 {
                 return;
             }
-            let bypasses_armor = reason.contains("fell") || reason.contains("starved");
+            let bypasses_armor = reason.contains("fell")
+                || reason.contains("starved")
+                || reason.contains("magic")
+                || reason.contains("withered")
+                || reason.contains("poison");
             if !bypasses_armor && p.is_blocking && p.shield_cooldown_ticks == 0 {
                 let (apos, weapon) = attacker.unwrap_or((
                     Vec3::new(
@@ -3971,8 +4073,8 @@ impl SimState {
                     return;
                 }
             }
-            // Exact vanilla armor mitigation (CombatRules.getDamageAfterAbsorb) unless fall/starvation
-            let effective = if bypasses_armor {
+            // Exact vanilla armor mitigation (CombatRules.getDamageAfterAbsorb) unless bypasses_armor
+            let after_armor = if bypasses_armor {
                 amount
             } else {
                 let mut total_armor = 0.0_f32;
@@ -3990,37 +4092,124 @@ impl SimState {
                     .clamp(0.0, 20.0);
                 amount * (1.0 - f / 25.0)
             };
-            p.health = (p.health - effective).max(0.0);
-            let _ = p
-                .tx
-                .send(encode_play_set_health(p.health, p.food, p.saturation));
-            hurt_pkt = Some(encode_play_hurt_animation(p.entity_id, 0.0));
-            if p.health <= 0.0 {
-                p.dead = true;
-                let death_bp = BlockPos::new(
-                    p.pos.x.floor() as i32,
-                    p.pos.y.floor() as i32,
-                    p.pos.z.floor() as i32,
-                );
-                p.last_death = Some(("minecraft:overworld".into(), death_bp));
-                if let Some(menu) = p.open_menu.take() {
-                    let _ = p.tx.send(encode_play_container_close(menu.container_id()));
-                }
-                let mut drops = Vec::new();
-                if !keep_inv {
-                    for s in p.inventory.slots.iter_mut() {
-                        if !s.is_empty() {
-                            drops.push(std::mem::take(s));
+            // Vanilla Resistance effect (20% reduction per level) + Protection EPF
+            let res_amp = p
+                .effects
+                .iter()
+                .find(|e| e.name == "minecraft:resistance")
+                .map(|e| (e.amplifier + 1).clamp(1, 5))
+                .unwrap_or(0);
+            let after_res = if res_amp > 0 && !reason.contains("command") && !reason.contains("starved") {
+                after_armor * (1.0 - 0.2 * (res_amp as f32)).max(0.0)
+            } else {
+                after_armor
+            };
+            let is_fall = reason.contains("fell");
+            let is_fire = reason.contains("burn") || reason.contains("lava") || reason.contains("fire");
+            let is_blast = reason.contains("blew");
+            let is_proj = reason.contains("shot") || reason.contains("arrow");
+            let mut epf = 0i32;
+            if !reason.contains("command") && !reason.contains("starved") {
+                for slot in 5..=8 {
+                    let st = &p.inventory.slots[slot];
+                    if st.is_empty() {
+                        continue;
+                    }
+                    for (eid, lvl) in read_item_enchantments(st) {
+                        let l = lvl as i32;
+                        match eid.as_str() {
+                            "minecraft:protection" => epf += l,
+                            "minecraft:feather_falling" if is_fall => epf += l * 3,
+                            "minecraft:fire_protection" if is_fire => epf += l * 2,
+                            "minecraft:blast_protection" if is_blast => epf += l * 2,
+                            "minecraft:projectile_protection" if is_proj => epf += l * 2,
+                            _ => {}
                         }
                     }
                 }
-                death_info = Some((
-                    p.entity_id,
-                    format!("{} {reason}", p.profile.name),
-                    p.pos,
-                    drops,
-                ));
             }
+            let effective = after_res * (1.0 - (epf.min(20) as f32) / 25.0);
+
+            if (p.health - effective) <= 0.0 && !reason.contains("command") && !reason.contains("void") {
+                let totem_id = mc_data::items::item_by_name("minecraft:totem_of_undying").map(|i| i.id);
+                let held_idx = p.inventory.held_slot_index();
+                let totem_slot = totem_id.and_then(|tid| {
+                    if p.inventory.slots[PlayerInventory::OFFHAND_SLOT].item_id == tid
+                        && !p.inventory.slots[PlayerInventory::OFFHAND_SLOT].is_empty()
+                    {
+                        Some(PlayerInventory::OFFHAND_SLOT)
+                    } else if p.inventory.slots[held_idx].item_id == tid
+                        && !p.inventory.slots[held_idx].is_empty()
+                    {
+                        Some(held_idx)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(tslot) = totem_slot {
+                    let off = tslot == PlayerInventory::OFFHAND_SLOT;
+                    if let Some((si, updated)) = p.inventory.consume_one(off) {
+                        let sid = p.inventory.next_state_id();
+                        let _ = p.tx.send(encode_play_container_set_slot(0, sid, si, &updated));
+                    }
+                    p.health = 1.0;
+                    p.fall_distance = 0.0;
+                    let removed_ids: Vec<i32> = p.effects.iter().map(|e| e.effect_id).collect();
+                    p.effects.clear();
+                    for eid in removed_ids {
+                        let _ = p.tx.send(encode_play_remove_mob_effect(p.entity_id, eid));
+                    }
+                    let _ = p.tx.send(encode_play_set_health(p.health, p.food, p.saturation));
+                    totem_used = true;
+                    totem_eid = p.entity_id;
+                }
+            }
+
+            if !totem_used {
+                p.health = (p.health - effective).max(0.0);
+                let _ = p
+                    .tx
+                    .send(encode_play_set_health(p.health, p.food, p.saturation));
+                hurt_pkt = Some(encode_play_hurt_animation(p.entity_id, 0.0));
+                if p.health <= 0.0 {
+                    p.dead = true;
+                    let death_bp = BlockPos::new(
+                        p.pos.x.floor() as i32,
+                        p.pos.y.floor() as i32,
+                        p.pos.z.floor() as i32,
+                    );
+                    p.last_death = Some(("minecraft:overworld".into(), death_bp));
+                    if let Some(menu) = p.open_menu.take() {
+                        let _ = p.tx.send(encode_play_container_close(menu.container_id()));
+                    }
+                    let mut drops = Vec::new();
+                    if !keep_inv {
+                        for s in p.inventory.slots.iter_mut() {
+                            if !s.is_empty() {
+                                drops.push(std::mem::take(s));
+                            }
+                        }
+                    }
+                    death_info = Some((
+                        p.entity_id,
+                        format!("{} {reason}", p.profile.name),
+                        p.pos,
+                        drops,
+                    ));
+                }
+            }
+        }
+
+        if totem_used {
+            let pkt = encode_play_entity_event(totem_eid, 35);
+            for (_, other) in self.players.iter() {
+                let _ = other.tx.send(pkt.clone());
+            }
+            let _ = self.give_player_effect(handle, "minecraft:regeneration", 900, 1);
+            let _ = self.give_player_effect(handle, "minecraft:absorption", 100, 1);
+            let _ = self.give_player_effect(handle, "minecraft:fire_resistance", 800, 0);
+            self.award_player_advancements(handle, |adv| adv.check_used_totem());
+            return;
         }
 
         if let Some(hp) = hurt_pkt {
@@ -4983,6 +5172,7 @@ fn process_event(
                 xp_progress,
                 xp_total,
                 inventory,
+                ender_chest,
             ) = if let Some(s) = saved_opt {
                 let mut inv = PlayerInventory::new();
                 inv.slots = s.slots;
@@ -5001,6 +5191,7 @@ fn process_event(
                     s.xp_progress,
                     s.xp_total,
                     inv,
+                    s.ender_items,
                 )
             } else {
                 (
@@ -5017,6 +5208,7 @@ fn process_event(
                     0.0_f32,
                     0_i32,
                     PlayerInventory::new(),
+                    vec![ItemStack::EMPTY; 27],
                 )
             };
 
@@ -5275,6 +5467,7 @@ fn process_event(
                 max_unacknowledged_batches: 4,
                 view_distance: radius,
                 inventory,
+                ender_chest,
                 next_teleport_id: 2,
                 next_container_id: 1,
                 open_menu: None,
@@ -5489,6 +5682,16 @@ fn process_event(
                             PlayerActionType::StopDestroyBlock if p.gamemode == 0 => {
                                 let cur = sim.world.get_block(pos);
                                 if !cur.is_air() && cur.props().destroy_speed >= 0.0 {
+                                    let held_idx = p.inventory.held_slot_index();
+                                    let enchants = read_item_enchantments(&p.inventory.slots[held_idx]);
+                                    let silk_touch = enchants
+                                        .iter()
+                                        .any(|(n, l)| n == "minecraft:silk_touch" && *l > 0);
+                                    let fortune = enchants
+                                        .iter()
+                                        .find(|(n, _)| n == "minecraft:fortune")
+                                        .map(|(_, l)| *l)
+                                        .unwrap_or(0);
                                     let removed_be = sim.world.take_block_entity(pos);
                                     if let Some((old, _)) =
                                         sim.world.set_block_and_relight(pos, BlockStateId::AIR)
@@ -5501,13 +5704,73 @@ fn process_event(
                                             now,
                                             &[pos],
                                         ));
+                                        if cur.props().destroy_speed > 0.0 {
+                                            let tool = &mut p.inventory.slots[held_idx];
+                                            if SimState::apply_item_durability(
+                                                tool,
+                                                1,
+                                                now ^ (pos.x as u64).wrapping_mul(31),
+                                            ) || !tool.is_empty()
+                                            {
+                                                let st_sync = tool.clone();
+                                                let sid = p.inventory.next_state_id();
+                                                let _ = p.tx.send(encode_play_container_set_slot(
+                                                    0,
+                                                    sid,
+                                                    held_idx as i16,
+                                                    &st_sync,
+                                                ));
+                                            }
+                                        }
                                         let drop_pos = Vec3::new(
                                             pos.x as f64 + 0.5,
                                             pos.y as f64 + 0.5,
                                             pos.z as f64 + 0.5,
                                         );
-                                        if let Some(loot) = block_loot(old.block_name()) {
-                                            let cnt = loot.min_count.max(1);
+                                        let bname = old.block_name();
+                                        let silk_eligible = silk_touch
+                                            && old.props().item_id > 0
+                                            && (bname.ends_with("_ore")
+                                                || matches!(
+                                                    bname,
+                                                    "minecraft:stone"
+                                                        | "minecraft:deepslate"
+                                                        | "minecraft:grass_block"
+                                                        | "minecraft:mycelium"
+                                                        | "minecraft:podzol"
+                                                        | "minecraft:glass"
+                                                        | "minecraft:ice"
+                                                        | "minecraft:packed_ice"
+                                                        | "minecraft:blue_ice"
+                                                        | "minecraft:glowstone"
+                                                        | "minecraft:sea_lantern"
+                                                        | "minecraft:bookshelf"
+                                                        | "minecraft:melon"
+                                                )
+                                                || bname.ends_with("_glass")
+                                                || bname.ends_with("_glass_pane"));
+                                        if silk_eligible {
+                                            drop_spawns.push((
+                                                drop_pos,
+                                                Vec3::new(0.0, 0.2, 0.0),
+                                                ItemStack::new(old.props().item_id, 1),
+                                                10,
+                                            ));
+                                        } else if let Some(loot) = block_loot(bname) {
+                                            let base_cnt = loot.min_count.max(1);
+                                            let cnt = if fortune > 0
+                                                && (bname.ends_with("_ore") || bname == "minecraft:amethyst_cluster")
+                                                && loot.item_id != old.props().item_id
+                                            {
+                                                let bonus = ((now
+                                                    .wrapping_add(pos.x as u64 * 17)
+                                                    .wrapping_add(pos.z as u64 * 53))
+                                                    % (fortune as u64 + 2))
+                                                    as u8;
+                                                base_cnt.saturating_add(bonus)
+                                            } else {
+                                                base_cnt
+                                            };
                                             drop_spawns.push((
                                                 drop_pos,
                                                 Vec3::new(0.0, 0.2, 0.0),
@@ -5612,6 +5875,7 @@ fn process_event(
                                 | "minecraft:cartography_table"
                                 | "minecraft:loom"
                                 | "minecraft:crafter"
+                                | "minecraft:ender_chest"
                         ) || matches!(
                             clicked_kind,
                             KIND_CHEST
@@ -5675,6 +5939,100 @@ fn process_event(
                             pending_bed_use = Some(hit.pos);
                         } else if clicked_kind == KIND_SIGN {
                             let _ = p.tx.send(encode_play_open_sign_editor(hit.pos, true));
+                        } else if clicked_name == "minecraft:bell" {
+                            if let Some(bid) = static_registry_protocol_id("minecraft:block", clicked_name) {
+                                let _ = p.tx.send(encode_play_block_event(hit.pos, 1, 0, bid));
+                            }
+                            if let Some(snd) = static_registry_protocol_id("minecraft:sound_event", "minecraft:block.bell.use") {
+                                let _ = p.tx.send(encode_play_sound(
+                                    snd,
+                                    SoundSource::Blocks,
+                                    hit.pos.x as f64 + 0.5,
+                                    hit.pos.y as f64 + 0.5,
+                                    hit.pos.z as f64 + 0.5,
+                                    2.0,
+                                    1.0,
+                                    now as i64,
+                                ));
+                            }
+                        } else if clicked_name == "minecraft:note_block" {
+                            let mut nbt = hit_st.to_nbt();
+                            let cur_note: u8 = nbt
+                                .get_compound("Properties")
+                                .and_then(|pr| pr.get_string("note"))
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let next_note = (cur_note + 1) % 25;
+                            let mut props = nbt.get_compound("Properties").cloned().unwrap_or_default();
+                            props.insert("note", NbtTag::String(next_note.to_string()));
+                            nbt.insert("Properties", NbtTag::Compound(props));
+                            if let Some(ns) = lookup_block_state_from_nbt(&nbt) {
+                                if sim.world.set_block_and_relight(hit.pos, ns).is_some() {
+                                    block_changes.push((hit.pos, ns));
+                                }
+                            }
+                            if let Some(bid) = static_registry_protocol_id("minecraft:block", clicked_name) {
+                                let _ = p.tx.send(encode_play_block_event(hit.pos, 0, next_note, bid));
+                            }
+                            if let Some(snd) = static_registry_protocol_id("minecraft:sound_event", "minecraft:block.note_block.harp") {
+                                let pitch = 2.0_f32.powf((next_note as f32 - 12.0) / 12.0);
+                                let _ = p.tx.send(encode_play_sound(
+                                    snd,
+                                    SoundSource::Records,
+                                    hit.pos.x as f64 + 0.5,
+                                    hit.pos.y as f64 + 0.5,
+                                    hit.pos.z as f64 + 0.5,
+                                    3.0,
+                                    pitch,
+                                    now as i64,
+                                ));
+                            }
+                        } else if clicked_name == "minecraft:respawn_anchor" {
+                            let offhand = hand == InteractionHand::OffHand;
+                            let held = if offhand {
+                                p.inventory.offhand_item()
+                            } else {
+                                p.inventory.held_item()
+                            };
+                            let held_name = item_by_id(held.item_id).map(|i| i.name).unwrap_or("");
+                            let mut nbt = hit_st.to_nbt();
+                            let charges: u8 = nbt
+                                .get_compound("Properties")
+                                .and_then(|pr| pr.get_string("charges"))
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            if held_name == "minecraft:glowstone" && charges < 4 {
+                                let next_c = charges + 1;
+                                let mut props = nbt.get_compound("Properties").cloned().unwrap_or_default();
+                                props.insert("charges", NbtTag::String(next_c.to_string()));
+                                nbt.insert("Properties", NbtTag::Compound(props));
+                                if let Some(ns) = lookup_block_state_from_nbt(&nbt) {
+                                    if sim.world.set_block_and_relight(hit.pos, ns).is_some() {
+                                        block_changes.push((hit.pos, ns));
+                                    }
+                                }
+                                if p.gamemode == 0 {
+                                    if let Some((si, updated)) = p.inventory.consume_one(offhand) {
+                                        let sid = p.inventory.next_state_id();
+                                        let _ = p.tx.send(encode_play_container_set_slot(0, sid, si, &updated));
+                                    }
+                                }
+                            } else if charges > 0 {
+                                if p.dimension == DimensionId::Nether {
+                                    p.spawnpoint = Some(hit.pos);
+                                    if let Ok(pkt) = encode_play_system_chat("Respawn point set", false) {
+                                        let _ = p.tx.send(pkt);
+                                    }
+                                } else {
+                                    let _ = sim.world.set_block_and_relight(hit.pos, BlockStateId::AIR);
+                                    block_changes.push((hit.pos, BlockStateId::AIR));
+                                    pending_explosion = Some((
+                                        Vec3::new(hit.pos.x as f64 + 0.5, hit.pos.y as f64 + 0.5, hit.pos.z as f64 + 0.5),
+                                        5.0,
+                                        true,
+                                    ));
+                                }
+                            }
                         } else if let Some(interacted) =
                             interact_block(&mut sim.world, &mut sim.scheduler, now, hit.pos)
                         {
@@ -5731,6 +6089,103 @@ fn process_event(
                                         let fire_st = BlockStateId(FIRE_STATE_ID);
                                         if sim.world.set_block_and_relight(fire_pos, fire_st).is_some() {
                                             block_changes.push((fire_pos, fire_st));
+                                        }
+                                    }
+                                }
+                            } else if held_name == "minecraft:water_bucket"
+                                || held_name == "minecraft:lava_bucket"
+                            {
+                                let fpos = hit.direction.offset_pos(hit.pos);
+                                let is_lava = held_name == "minecraft:lava_bucket";
+                                if is_lava || p.dimension != DimensionId::Nether {
+                                    let existing = sim.world.get_block(fpos);
+                                    if existing.is_air() || existing.props().can_be_replaced() {
+                                        let fstate = BlockStateId(if is_lava {
+                                            LAVA_STATES[0]
+                                        } else {
+                                            WATER_STATES[0]
+                                        });
+                                        if sim.world.set_block_and_relight(fpos, fstate).is_some() {
+                                            block_changes.push((fpos, fstate));
+                                            let mut dw = sim.world.as_dim_world(p.dimension);
+                                            schedule_adjacent_fluids(
+                                                &mut dw,
+                                                &mut sim.scheduler,
+                                                now,
+                                                fpos,
+                                                p.dimension == DimensionId::Nether,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    pending_level_events.push((1009, fpos, 0)); // Nether water fizz
+                                }
+                                if p.gamemode == 0 {
+                                    if let Some(empty_b) = mc_data::items::item_by_name("minecraft:bucket") {
+                                        let slot_idx = if offhand {
+                                            PlayerInventory::OFFHAND_SLOT
+                                        } else {
+                                            p.inventory.held_slot_index()
+                                        };
+                                        p.inventory.slots[slot_idx] = ItemStack::new(empty_b.id, 1);
+                                        let sid = p.inventory.next_state_id();
+                                        let _ = p.tx.send(encode_play_container_set_slot(
+                                            0,
+                                            sid,
+                                            slot_idx as i16,
+                                            &p.inventory.slots[slot_idx],
+                                        ));
+                                    }
+                                }
+                            } else if held_name == "minecraft:bucket" {
+                                let fpos = hit.direction.offset_pos(hit.pos);
+                                let fst = sim.world.get_block(fpos);
+                                let fbeh = block_behavior(fst.0);
+                                let pickup_name = if (fbeh.kind == KIND_WATER || fbeh.kind == KIND_LAVA)
+                                    && fbeh.power() == 0
+                                {
+                                    Some(if fbeh.kind == KIND_WATER {
+                                        "minecraft:water_bucket"
+                                    } else {
+                                        "minecraft:lava_bucket"
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some(new_item) = pickup_name {
+                                    if sim.world.set_block_and_relight(fpos, BlockStateId::AIR).is_some() {
+                                        block_changes.push((fpos, BlockStateId::AIR));
+                                        let mut dw = sim.world.as_dim_world(p.dimension);
+                                        schedule_adjacent_fluids(
+                                            &mut dw,
+                                            &mut sim.scheduler,
+                                            now,
+                                            fpos,
+                                            p.dimension == DimensionId::Nether,
+                                        );
+                                        if p.gamemode == 0 {
+                                            if let Some(ni) = mc_data::items::item_by_name(new_item) {
+                                                let slot_idx = if offhand {
+                                                    PlayerInventory::OFFHAND_SLOT
+                                                } else {
+                                                    p.inventory.held_slot_index()
+                                                };
+                                                p.inventory.slots[slot_idx] = ItemStack::new(ni.id, 1);
+                                                let sid = p.inventory.next_state_id();
+                                                let _ = p.tx.send(encode_play_container_set_slot(
+                                                    0,
+                                                    sid,
+                                                    slot_idx as i16,
+                                                    &p.inventory.slots[slot_idx],
+                                                ));
+                                                let aw = p.advancements.check_item_obtained(new_item);
+                                                let pname = p.profile.name.clone();
+                                                let sync = p.advancements.encode_sync_packet(false, true);
+                                                if !sync.is_empty() {
+                                                    let _ = p.tx.send(sync);
+                                                }
+                                                let _ = (pname, aw);
+                                            }
                                         }
                                     }
                                 }
@@ -6228,19 +6683,68 @@ fn process_event(
             }
 
             if let Some(target_eid) = pending_attack {
-                let (attacker_yaw, attack_dmg) = sim
+                let (attacker_yaw, attack_dmg, kb_bonus, looting_lvl) = sim
                     .players
-                    .get(handle)
+                    .get_mut(handle)
                     .map(|p| {
-                        let held_id = p.inventory.held_item().item_id;
+                        let held_idx = p.inventory.held_slot_index();
+                        let held_stack = &p.inventory.slots[held_idx];
+                        let held_id = held_stack.item_id;
                         let bonus = if held_id > 0 {
                             item_combat_stats(held_id).attack_damage
                         } else {
                             0.0
                         };
-                        ((p.yaw as f64).to_radians(), (1.0 + bonus).max(1.0))
+                        let enchants = read_item_enchantments(held_stack);
+                        let sharp = enchants
+                            .iter()
+                            .find(|(n, _)| n == "minecraft:sharpness")
+                            .map(|(_, l)| 0.5 * (*l as f32) + 0.5)
+                            .unwrap_or(0.0);
+                        let kb = enchants
+                            .iter()
+                            .find(|(n, _)| n == "minecraft:knockback")
+                            .map(|(_, l)| *l as f64)
+                            .unwrap_or(0.0);
+                        let loot = enchants
+                            .iter()
+                            .find(|(n, _)| n == "minecraft:looting")
+                            .map(|(_, l)| *l)
+                            .unwrap_or(0);
+                        let str_bonus: f32 = p
+                            .effects
+                            .iter()
+                            .filter(|e| e.name == "minecraft:strength")
+                            .map(|e| 3.0 * (e.amplifier + 1) as f32)
+                            .sum();
+                        let weak_pen: f32 = p
+                            .effects
+                            .iter()
+                            .filter(|e| e.name == "minecraft:weakness")
+                            .map(|e| 4.0 * (e.amplifier + 1) as f32)
+                            .sum();
+                        if p.gamemode == 0 {
+                            let tool = &mut p.inventory.slots[held_idx];
+                            if SimState::apply_item_durability(tool, 1, now ^ 0x55AA) || !tool.is_empty()
+                            {
+                                let st = tool.clone();
+                                let sid = p.inventory.next_state_id();
+                                let _ = p.tx.send(encode_play_container_set_slot(
+                                    0,
+                                    sid,
+                                    held_idx as i16,
+                                    &st,
+                                ));
+                            }
+                        }
+                        (
+                            (p.yaw as f64).to_radians(),
+                            (1.0 + bonus + sharp + str_bonus - weak_pen).max(0.5),
+                            kb,
+                            loot,
+                        )
                     })
-                    .unwrap_or((0.0, 1.0));
+                    .unwrap_or((0.0, 1.0, 0.0, 0));
                 let target_h = sim
                     .entities
                     .iter()
@@ -6261,9 +6765,10 @@ fn process_event(
                             if *hurt_ticks == 0 {
                                 *health = (*health - attack_dmg).max(0.0);
                                 *hurt_ticks = 10;
-                                ent.vel.x += -attacker_yaw.sin() * 0.4;
-                                ent.vel.y = 0.35;
-                                ent.vel.z += attacker_yaw.cos() * 0.4;
+                                let kb_scale = 0.4 + 0.5 * kb_bonus;
+                                ent.vel.x += -attacker_yaw.sin() * kb_scale;
+                                ent.vel.y = 0.35 + 0.05 * kb_bonus;
+                                ent.vel.z += attacker_yaw.cos() * kb_scale;
                                 knock_pkt = Some(encode_play_set_entity_motion(ent.entity_id, ent.vel));
                                 health_pkt = Some(encode_play_set_entity_data(
                                     ent.entity_id,
@@ -6293,7 +6798,12 @@ fn process_event(
                         }
                         if let Some((dpos, mtype)) = mob_death_drop {
                             for drop in entity_loot(&mtype) {
-                                let cnt = drop.min_count.max(1);
+                                let bonus = if looting_lvl > 0 {
+                                    ((now.wrapping_add(drop.item_id as u64)) % (looting_lvl as u64 + 1)) as u8
+                                } else {
+                                    0
+                                };
+                                let cnt = drop.min_count.max(1).saturating_add(bonus);
                                 let ieid = sim.alloc_entity_id();
                                 sim.spawn_world_entity(WorldEntity::spawn_item(
                                     ieid,
@@ -7553,6 +8063,80 @@ fn process_event(
             }
         },
 
+        TickEvent::Extra5Packet { handle, packet } => match packet {
+            PlayExtra5Serverbound::Pong { .. }
+            | PlayExtra5Serverbound::ResourcePack { .. }
+            | PlayExtra5Serverbound::CookieResponse { .. }
+            | PlayExtra5Serverbound::ConfigurationAcknowledged => {}
+            PlayExtra5Serverbound::SpectatorAction { entity_id } => {
+                if let Some(teid) = entity_id {
+                    let dest = sim
+                        .players
+                        .iter()
+                        .find_map(|(_, pl)| if pl.entity_id == teid { Some(pl.pos) } else { None })
+                        .or_else(|| {
+                            sim.entities
+                                .iter()
+                                .find_map(|(_, ent)| if ent.entity_id == teid { Some(ent.pos) } else { None })
+                        });
+                    if let (Some(target_pos), Some(p)) = (dest, sim.players.get_mut(handle)) {
+                        if p.gamemode == 3 {
+                            p.pos = target_pos;
+                            let tp_id = p.next_teleport_id;
+                            p.next_teleport_id += 1;
+                            let _ = p.tx.send(encode_play_player_position(
+                                tp_id,
+                                target_pos,
+                                Vec3::ZERO,
+                                p.yaw,
+                                p.pitch,
+                                0,
+                            ));
+                        }
+                    }
+                }
+            }
+            PlayExtra5Serverbound::SetCommandMinecart { .. } => {}
+            PlayExtra5Serverbound::SetStructureBlock {
+                pos,
+                name,
+                offset_x,
+                offset_y,
+                offset_z,
+                size_x,
+                size_y,
+                size_z,
+                mirror,
+                rotation,
+                mode,
+                seed,
+                integrity,
+                flags,
+                ..
+            } => {
+                if let Some(be) = sim.world.ensure_block_entity(pos) {
+                    let mut c = NbtCompound::new();
+                    c.insert("name", NbtTag::String(name));
+                    c.insert("posX", NbtTag::Int(offset_x as i32));
+                    c.insert("posY", NbtTag::Int(offset_y as i32));
+                    c.insert("posZ", NbtTag::Int(offset_z as i32));
+                    c.insert("sizeX", NbtTag::Int(size_x as i32));
+                    c.insert("sizeY", NbtTag::Int(size_y as i32));
+                    c.insert("sizeZ", NbtTag::Int(size_z as i32));
+                    c.insert("mirror", NbtTag::Int(mirror));
+                    c.insert("rotation", NbtTag::Int(rotation));
+                    c.insert("mode", NbtTag::Int(mode));
+                    c.insert("seed", NbtTag::Long(seed));
+                    c.insert("integrity", NbtTag::Float(integrity));
+                    c.insert("flags", NbtTag::Byte(flags as i8));
+                    be.kind = BlockEntityKind::Raw {
+                        id: "minecraft:structure_block".into(),
+                        nbt: c,
+                    };
+                }
+            }
+        },
+
         TickEvent::Disconnect { handle } => {
             if let Some(removed) = sim.players.remove(handle) {
                 sim.fishing.cancel(removed.entity_id);
@@ -7856,6 +8440,13 @@ async fn handle_connection(
                                             let _ = ctx.tick_tx.send(TickEvent::Extra4Packet {
                                                 handle: player_handle,
                                                 packet: e4,
+                                            });
+                                        } else if let Ok(Some(e5)) =
+                                            decode_play_extra5_serverbound(pid, body)
+                                        {
+                                            let _ = ctx.tick_tx.send(TickEvent::Extra5Packet {
+                                                handle: player_handle,
+                                                packet: e5,
                                             });
                                         }
                                     }

@@ -29,6 +29,7 @@ pub struct SavedPlayerData {
     pub xp_total: i32,
     pub selected_hotbar: u8,
     pub slots: Vec<ItemStack>,
+    pub ender_items: Vec<ItemStack>,
 }
 
 fn stack_to_nbt(stack: &ItemStack) -> Option<NbtCompound> {
@@ -124,6 +125,15 @@ pub fn save_player_data(
     if !equip.is_empty() {
         root.insert("equipment", NbtTag::Compound(equip));
     }
+
+    let mut ender_list = Vec::new();
+    for (idx, st) in data.ender_items.iter().take(27).enumerate() {
+        if let Some(mut c) = stack_to_nbt(st) {
+            c.insert("Slot", NbtTag::Byte(idx as i8));
+            ender_list.push(NbtTag::Compound(c));
+        }
+    }
+    root.insert("EnderItems", NbtTag::List(ender_list));
 
     let raw_bytes = mc_nbt::write_file_bytes("", &root).map_err(|e| e.to_string())?;
     {
@@ -246,6 +256,23 @@ pub fn load_player_data(world_dir: &Path, uuid: Uuid) -> Option<SavedPlayerData>
         }
     }
 
+    let mut ender_items = vec![ItemStack::EMPTY; 27];
+    if let Some(ender) = root.get_list("EnderItems") {
+        for tag in ender {
+            let Some(ec) = tag.as_compound() else {
+                continue;
+            };
+            let Some(slot_byte) = ec.get_byte("Slot") else {
+                continue;
+            };
+            if (0..27).contains(&slot_byte) {
+                if let Some(stack) = stack_from_nbt(ec) {
+                    ender_items[slot_byte as usize] = stack;
+                }
+            }
+        }
+    }
+
     Some(SavedPlayerData {
         dimension,
         pos,
@@ -261,6 +288,7 @@ pub fn load_player_data(world_dir: &Path, uuid: Uuid) -> Option<SavedPlayerData>
         xp_total,
         selected_hotbar,
         slots,
+        ender_items,
     })
 }
 
@@ -320,6 +348,9 @@ mod tests {
         add_experience_points(&mut lvl, &mut prog, &mut tot, 55);
         assert_eq!(lvl, 5); // 7 + 9 + 11 + 13 + 15 = 55 exact level 5!
 
+        let mut ender_items = vec![ItemStack::EMPTY; 27];
+        ender_items[13] = ItemStack::from_name("minecraft:ender_pearl", 4).unwrap();
+
         let saved = SavedPlayerData {
             dimension: DimensionId::Nether,
             pos: Vec3::new(12.5, 64.0, -33.25),
@@ -335,9 +366,12 @@ mod tests {
             xp_total: tot,
             selected_hotbar: 2,
             slots,
+            ender_items: ender_items.clone(),
         };
         save_player_data(&tmp, uuid, &saved).unwrap();
         let loaded = load_player_data(&tmp, uuid).expect("playerdata file must load");
+        assert_eq!(loaded.ender_items[13].item_id, ender_items[13].item_id);
+        assert_eq!(loaded.ender_items[13].count, 4);
         assert_eq!(loaded.dimension, DimensionId::Nether);
         assert_eq!(loaded.pos, saved.pos);
         assert_eq!(loaded.health, 16.5);
