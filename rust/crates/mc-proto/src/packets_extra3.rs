@@ -300,6 +300,240 @@ pub fn encode_play_update_advancements(
     Ok(w.into_bytes())
 }
 
+// ---------------- Recipe Book & UpdateRecipes Packets ----------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecipeBookTypeSettings {
+    pub open: bool,
+    pub filtering: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecipeBookSettingsWire {
+    pub crafting: RecipeBookTypeSettings,
+    pub furnace: RecipeBookTypeSettings,
+    pub blast_furnace: RecipeBookTypeSettings,
+    pub smoker: RecipeBookTypeSettings,
+}
+
+/// `ClientboundRecipeBookSettingsPacket` (`minecraft:recipe_book_settings`, ID 77).
+pub fn encode_play_recipe_book_settings(settings: RecipeBookSettingsWire) -> Vec<u8> {
+    let mut w = PacketWriter::with_capacity(12);
+    w.write_varint(packet_ids::play::clientbound::RECIPE_BOOK_SETTINGS);
+    for s in [
+        settings.crafting,
+        settings.furnace,
+        settings.blast_furnace,
+        settings.smoker,
+    ] {
+        w.write_bool(s.open);
+        w.write_bool(s.filtering);
+    }
+    w.into_bytes()
+}
+
+/// `ClientboundRecipeBookRemovePacket` (`minecraft:recipe_book_remove`, ID 76).
+pub fn encode_play_recipe_book_remove(recipe_ids: &[i32]) -> Vec<u8> {
+    let mut w = PacketWriter::with_capacity(8 + recipe_ids.len() * 3);
+    w.write_varint(packet_ids::play::clientbound::RECIPE_BOOK_REMOVE);
+    w.write_varint(recipe_ids.len() as i32);
+    for &id in recipe_ids {
+        w.write_varint(id);
+    }
+    w.into_bytes()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SlotDisplayWire {
+    Empty,
+    AnyFuel,
+    Item(i32),
+    ItemStack { item_id: i32, count: i32 },
+    Composite(Vec<SlotDisplayWire>),
+}
+
+impl SlotDisplayWire {
+    fn write_to(&self, w: &mut PacketWriter) {
+        match self {
+            Self::Empty => w.write_varint(0),
+            Self::AnyFuel => w.write_varint(1),
+            Self::Item(item_id) => {
+                w.write_varint(4);
+                w.write_varint(*item_id);
+            }
+            Self::ItemStack { item_id, count } => {
+                w.write_varint(5);
+                w.write_varint(*item_id);
+                w.write_varint(*count);
+                w.write_varint(0);
+                w.write_varint(0);
+            }
+            Self::Composite(items) => {
+                w.write_varint(10);
+                w.write_varint(items.len() as i32);
+                for it in items {
+                    it.write_to(w);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecipeDisplayWire {
+    CraftingShapeless {
+        ingredients: Vec<SlotDisplayWire>,
+        result: SlotDisplayWire,
+        crafting_station: SlotDisplayWire,
+    },
+    CraftingShaped {
+        width: i32,
+        height: i32,
+        ingredients: Vec<SlotDisplayWire>,
+        result: SlotDisplayWire,
+        crafting_station: SlotDisplayWire,
+    },
+    Furnace {
+        ingredient: SlotDisplayWire,
+        fuel: SlotDisplayWire,
+        result: SlotDisplayWire,
+        crafting_station: SlotDisplayWire,
+        duration: i32,
+        experience: f32,
+    },
+}
+
+impl RecipeDisplayWire {
+    fn write_to(&self, w: &mut PacketWriter) {
+        match self {
+            Self::CraftingShapeless {
+                ingredients,
+                result,
+                crafting_station,
+            } => {
+                w.write_varint(0);
+                w.write_varint(ingredients.len() as i32);
+                for ing in ingredients {
+                    ing.write_to(w);
+                }
+                result.write_to(w);
+                crafting_station.write_to(w);
+            }
+            Self::CraftingShaped {
+                width,
+                height,
+                ingredients,
+                result,
+                crafting_station,
+            } => {
+                w.write_varint(1);
+                w.write_varint(*width);
+                w.write_varint(*height);
+                w.write_varint(ingredients.len() as i32);
+                for ing in ingredients {
+                    ing.write_to(w);
+                }
+                result.write_to(w);
+                crafting_station.write_to(w);
+            }
+            Self::Furnace {
+                ingredient,
+                fuel,
+                result,
+                crafting_station,
+                duration,
+                experience,
+            } => {
+                w.write_varint(2);
+                ingredient.write_to(w);
+                fuel.write_to(w);
+                result.write_to(w);
+                crafting_station.write_to(w);
+                w.write_varint(*duration);
+                w.write_f32(*experience);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecipeBookEntryWire {
+    pub id: i32,
+    pub display: RecipeDisplayWire,
+    pub group: Option<i32>,
+    pub category_id: i32,
+    /// Optional crafting requirements (`Vec<Vec<item_id>>`).
+    pub requirements: Option<Vec<Vec<i32>>>,
+    pub notification: bool,
+    pub highlight: bool,
+}
+
+fn write_item_holder_set(w: &mut PacketWriter, item_ids: &[i32]) {
+    w.write_varint((item_ids.len() + 1) as i32);
+    for &id in item_ids {
+        w.write_varint(id);
+    }
+}
+
+/// `ClientboundRecipeBookAddPacket` (`minecraft:recipe_book_add`, ID 75).
+pub fn encode_play_recipe_book_add(entries: &[RecipeBookEntryWire], replace: bool) -> Vec<u8> {
+    let mut w = PacketWriter::with_capacity(64 + entries.len() * 32);
+    w.write_varint(packet_ids::play::clientbound::RECIPE_BOOK_ADD);
+    w.write_varint(entries.len() as i32);
+    for entry in entries {
+        w.write_varint(entry.id);
+        entry.display.write_to(&mut w);
+        match entry.group {
+            Some(g) => w.write_varint(g + 1),
+            None => w.write_varint(0),
+        }
+        w.write_varint(entry.category_id);
+        match &entry.requirements {
+            Some(reqs) => {
+                w.write_bool(true);
+                w.write_varint(reqs.len() as i32);
+                for ing_items in reqs {
+                    write_item_holder_set(&mut w, ing_items);
+                }
+            }
+            None => w.write_bool(false),
+        }
+        let mut flags = 0u8;
+        if entry.notification {
+            flags |= 1;
+        }
+        if entry.highlight {
+            flags |= 2;
+        }
+        w.write_u8(flags);
+    }
+    w.write_bool(replace);
+    w.into_bytes()
+}
+
+/// `ClientboundUpdateRecipesPacket` (`minecraft:update_recipes`, ID 136).
+pub fn encode_play_update_recipes(
+    item_sets: &[(&str, &[i32])],
+    stonecutter: &[(&[i32], SlotDisplayWire)],
+) -> Vec<u8> {
+    let mut w = PacketWriter::with_capacity(64);
+    w.write_varint(packet_ids::play::clientbound::UPDATE_RECIPES);
+    w.write_varint(item_sets.len() as i32);
+    for &(key, items) in item_sets {
+        w.write_string(key);
+        w.write_varint(items.len() as i32);
+        for &item_id in items {
+            w.write_varint(item_id);
+        }
+    }
+    w.write_varint(stonecutter.len() as i32);
+    for (input_items, display) in stonecutter {
+        write_item_holder_set(&mut w, input_items);
+        display.write_to(&mut w);
+    }
+    w.into_bytes()
+}
+
 // ======================== Serverbound Packets ========================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +563,14 @@ pub enum PlayExtra3Serverbound {
     },
     LockDifficulty {
         locked: bool,
+    },
+    RecipeBookChangeSettings {
+        book_type: i32,
+        is_open: bool,
+        is_filtering: bool,
+    },
+    RecipeBookSeenRecipe {
+        recipe_id: i32,
     },
 }
 
@@ -380,6 +622,18 @@ pub fn decode_play_extra3_serverbound(
                 locked: r.read_bool()?,
             }))
         }
+        packet_ids::play::serverbound::RECIPE_BOOK_CHANGE_SETTINGS => Ok(Some(
+            PlayExtra3Serverbound::RecipeBookChangeSettings {
+                book_type: r.read_varint()?,
+                is_open: r.read_bool()?,
+                is_filtering: r.read_bool()?,
+            },
+        )),
+        packet_ids::play::serverbound::RECIPE_BOOK_SEEN_RECIPE => Ok(Some(
+            PlayExtra3Serverbound::RecipeBookSeenRecipe {
+                recipe_id: r.read_varint()?,
+            },
+        )),
         _ => Ok(None),
     }
 }
@@ -446,6 +700,22 @@ pub fn encode_sb_lock_difficulty(locked: bool) -> Vec<u8> {
     let mut w = PacketWriter::with_capacity(4);
     w.write_varint(packet_ids::play::serverbound::LOCK_DIFFICULTY);
     w.write_bool(locked);
+    w.into_bytes()
+}
+
+pub fn encode_sb_recipe_book_change_settings(book_type: i32, is_open: bool, is_filtering: bool) -> Vec<u8> {
+    let mut w = PacketWriter::with_capacity(8);
+    w.write_varint(packet_ids::play::serverbound::RECIPE_BOOK_CHANGE_SETTINGS);
+    w.write_varint(book_type);
+    w.write_bool(is_open);
+    w.write_bool(is_filtering);
+    w.into_bytes()
+}
+
+pub fn encode_sb_recipe_book_seen_recipe(recipe_id: i32) -> Vec<u8> {
+    let mut w = PacketWriter::with_capacity(8);
+    w.write_varint(packet_ids::play::serverbound::RECIPE_BOOK_SEEN_RECIPE);
+    w.write_varint(recipe_id);
     w.into_bytes()
 }
 
@@ -673,6 +943,93 @@ mod tests {
         assert_eq!(
             decode_frame(&sb_lock).unwrap(),
             Some(PlayExtra3Serverbound::LockDifficulty { locked: true })
+        );
+
+        // Recipe Book & UpdateRecipes round-trips against Java 26.3
+        let rb_settings = encode_play_recipe_book_settings(RecipeBookSettingsWire {
+            crafting: RecipeBookTypeSettings { open: true, filtering: false },
+            furnace: RecipeBookTypeSettings { open: false, filtering: true },
+            blast_furnace: RecipeBookTypeSettings::default(),
+            smoker: RecipeBookTypeSettings::default(),
+        });
+        assert_oracle_roundtrip("play", "clientbound", "minecraft:recipe_book_settings", &rb_settings);
+
+        let rb_rm = encode_play_recipe_book_remove(&[1, 5, 12]);
+        assert_oracle_roundtrip("play", "clientbound", "minecraft:recipe_book_remove", &rb_rm);
+
+        let oak_log_id = item_by_name("minecraft:oak_log").unwrap().id as i32;
+        let oak_planks_id = item_by_name("minecraft:oak_planks").unwrap().id as i32;
+        let craft_table_id = item_by_name("minecraft:crafting_table").unwrap().id as i32;
+        let iron_ore_id = item_by_name("minecraft:iron_ore").unwrap().id as i32;
+        let iron_ingot_id = item_by_name("minecraft:iron_ingot").unwrap().id as i32;
+        let furnace_id = item_by_name("minecraft:furnace").unwrap().id as i32;
+        let stone_id = item_by_name("minecraft:stone").unwrap().id as i32;
+        let stone_slab_id = item_by_name("minecraft:stone_slab").unwrap().id as i32;
+
+        let rb_add = encode_play_recipe_book_add(
+            &[
+                RecipeBookEntryWire {
+                    id: 1,
+                    display: RecipeDisplayWire::CraftingShapeless {
+                        ingredients: vec![SlotDisplayWire::Item(oak_log_id)],
+                        result: SlotDisplayWire::ItemStack {
+                            item_id: oak_planks_id,
+                            count: 4,
+                        },
+                        crafting_station: SlotDisplayWire::Item(craft_table_id),
+                    },
+                    group: None,
+                    category_id: 0,
+                    requirements: Some(vec![vec![oak_log_id]]),
+                    notification: true,
+                    highlight: true,
+                },
+                RecipeBookEntryWire {
+                    id: 2,
+                    display: RecipeDisplayWire::Furnace {
+                        ingredient: SlotDisplayWire::Item(iron_ore_id),
+                        fuel: SlotDisplayWire::AnyFuel,
+                        result: SlotDisplayWire::ItemStack {
+                            item_id: iron_ingot_id,
+                            count: 1,
+                        },
+                        crafting_station: SlotDisplayWire::Item(furnace_id),
+                        duration: 200,
+                        experience: 0.7,
+                    },
+                    group: Some(3),
+                    category_id: 0,
+                    requirements: None,
+                    notification: false,
+                    highlight: false,
+                },
+            ],
+            true,
+        );
+        assert_oracle_roundtrip("play", "clientbound", "minecraft:recipe_book_add", &rb_add);
+
+        let upd_recipes = encode_play_update_recipes(
+            &[("minecraft:furnace_input", &[iron_ore_id])],
+            &[(&[stone_id], SlotDisplayWire::ItemStack { item_id: stone_slab_id, count: 2 })],
+        );
+        assert_oracle_roundtrip("play", "clientbound", "minecraft:update_recipes", &upd_recipes);
+
+        let sb_rb_settings = encode_sb_recipe_book_change_settings(0, true, false);
+        assert_oracle_roundtrip("play", "serverbound", "minecraft:recipe_book_change_settings", &sb_rb_settings);
+        assert_eq!(
+            decode_frame(&sb_rb_settings).unwrap(),
+            Some(PlayExtra3Serverbound::RecipeBookChangeSettings {
+                book_type: 0,
+                is_open: true,
+                is_filtering: false,
+            })
+        );
+
+        let sb_rb_seen = encode_sb_recipe_book_seen_recipe(42);
+        assert_oracle_roundtrip("play", "serverbound", "minecraft:recipe_book_seen_recipe", &sb_rb_seen);
+        assert_eq!(
+            decode_frame(&sb_rb_seen).unwrap(),
+            Some(PlayExtra3Serverbound::RecipeBookSeenRecipe { recipe_id: 42 })
         );
     }
 }

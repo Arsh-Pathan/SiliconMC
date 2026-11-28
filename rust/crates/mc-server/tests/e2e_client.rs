@@ -8,12 +8,14 @@ use mc_oracle::{OracleClient, with_oracle};
 use mc_proto::{
     BlockHitResult, ClientCommandAction, ClientIntent, Direction, FramedConnection,
     HandshakeIntention, HashedStack, InteractionHand, PacketReader, PacketWriter, PlayerActionType,
-    encode_sb_command_suggestion, encode_sb_set_beacon, encode_serverbound_chat_command,
+    encode_sb_command_suggestion, encode_sb_edit_book, encode_sb_set_beacon,
+    encode_serverbound_attack, encode_serverbound_chat_command,
     encode_serverbound_client_command, encode_serverbound_container_click,
     encode_serverbound_container_close, encode_serverbound_interact,
-    encode_serverbound_player_action, encode_serverbound_player_input,
-    encode_serverbound_rename_item, encode_serverbound_set_creative_mode_slot,
-    encode_serverbound_sign_update, encode_serverbound_use_item, encode_serverbound_use_item_on,
+    encode_serverbound_player_action, encode_serverbound_player_command,
+    encode_serverbound_player_input, encode_serverbound_rename_item,
+    encode_serverbound_set_creative_mode_slot, encode_serverbound_sign_update,
+    encode_serverbound_use_item, encode_serverbound_use_item_on, player_command_action,
     player_input_flags,
 };
 use mc_server::{MinecraftServer, ServerConfig};
@@ -61,6 +63,16 @@ fn encode_serverbound_move_pos(x: f64, y: f64, z: f64) -> Vec<u8> {
     w.write_f64(y);
     w.write_f64(z);
     w.write_u8(1); // on_ground
+    w.into_bytes()
+}
+
+fn encode_sb_move_pos_air(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let mut w = PacketWriter::new();
+    w.write_varint(packet_ids::play::serverbound::MOVE_PLAYER_POS);
+    w.write_f64(x);
+    w.write_f64(y);
+    w.write_f64(z);
+    w.write_u8(0); // airborne
     w.into_bytes()
 }
 
@@ -194,9 +206,14 @@ async fn connect_and_join_play(
         if verify_packets_with_oracle && seen_types.insert(pid) {
             let (pt, _, reenc) =
                 with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
-            if pt == "minecraft:login" {
-                // ClientboundLoginPacket stores `levels` in a Java HashSet (unordered on re-encode)
-                assert_eq!(reenc.len(), raw.len(), "Live TCP minecraft:login length mismatch");
+            if pt == "minecraft:login"
+                || pt == "minecraft:update_recipes"
+                || pt == "minecraft:update_advancements"
+            {
+                // ClientboundLoginPacket (`levels`), ClientboundUpdateRecipesPacket (`RecipePropertySet`),
+                // and ClientboundUpdateAdvancementsPacket (`progress`/`added`) use unordered Java Set/Map
+                // collections on re-encode.
+                assert_eq!(reenc.len(), raw.len(), "Live TCP {pt} length mismatch");
             } else {
                 assert_eq!(reenc, raw, "Live TCP play packet {pt} differed from Java re-encode");
             }
@@ -2033,8 +2050,14 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
         .await
         .unwrap();
 
+    let dragon_type_id =
+        static_registry_protocol_id("minecraft:entity_type", "minecraft:ender_dragon").unwrap();
+    let crystal_type_id =
+        static_registry_protocol_id("minecraft:entity_type", "minecraft:end_crystal").unwrap();
     let mut got_end_respawn = false;
     let mut got_dragon_boss = false;
+    let mut got_dragon_entity = false;
+    let mut first_crystal_eid = None;
     for _ in 0..10_000 {
         let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
             .await
@@ -2050,13 +2073,140 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
             assert_eq!(pt, "minecraft:boss_event");
             assert_eq!(reenc, raw);
             got_dragon_boss = true;
+        } else if pid == packet_ids::play::clientbound::ADD_ENTITY {
+            let eid = r.read_varint().unwrap();
+            let _uuid = r.read_uuid().unwrap();
+            let etype = r.read_varint().unwrap();
+            if etype == dragon_type_id {
+                got_dragon_entity = true;
+            } else if etype == crystal_type_id && first_crystal_eid.is_none() {
+                first_crystal_eid = Some(eid);
+            }
         }
-        if got_end_respawn && got_dragon_boss {
+        if got_end_respawn && got_dragon_boss && got_dragon_entity && first_crystal_eid.is_some() {
             break;
         }
     }
     assert!(got_end_respawn, "Expected Respawn into minecraft:the_end");
     assert!(got_dragon_boss, "Expected Ender Dragon BossEvent upon entering The End");
+    assert!(got_dragon_entity, "Expected visible Ender Dragon AddEntity");
+    let crystal_eid = first_crystal_eid.expect("Expected visible End Crystal AddEntity");
+
+    // 17. Option 1 Client Playability: Crystal Destruction, UpdateAdvancements Toast,
+    //     EditBook Signing, Elytra Gliding, & Firework Rocket Boost!
+    c1.write_raw_packet(&encode_serverbound_attack(crystal_eid))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("give @p obsidian"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("gamemode creative"))
+        .await
+        .unwrap();
+    let writable_book = ItemStack::from_name("minecraft:writable_book", 1).unwrap();
+    c1.write_raw_packet(&encode_sb_set_carried_item(0)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &writable_book))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_edit_book(0, &["SiliconMC 26.3!"], Some("Chronicle")))
+        .await
+        .unwrap();
+
+    let elytra = ItemStack::from_name("minecraft:elytra", 1).unwrap();
+    let firework = ItemStack::from_name("minecraft:firework_rocket", 8).unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(6, &elytra))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &firework))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_move_pos_air(100.5, 55.0, 0.5))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_player_command(
+        1,
+        player_command_action::START_FALL_FLYING,
+        0,
+    ))
+    .await
+    .unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item(
+        InteractionHand::MainHand,
+        150,
+        0.0,
+        -15.0,
+    ))
+    .await
+    .unwrap();
+
+    let written_book_id = mc_data::items::item_by_name("minecraft:written_book").unwrap().id;
+    let mut got_crystal_removed = false;
+    let mut got_adv_toast = false;
+    let mut got_written_book_slot = false;
+    let mut got_glide_meta = false;
+    let mut got_firework_motion = false;
+    for _ in 0..5_000 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::REMOVE_ENTITIES {
+            let cnt = r.read_varint().unwrap();
+            for _ in 0..cnt {
+                if r.read_varint().unwrap() == crystal_eid {
+                    got_crystal_removed = true;
+                }
+            }
+        } else if pid == packet_ids::play::clientbound::UPDATE_ADVANCEMENTS {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:update_advancements");
+            assert_eq!(reenc.len(), raw.len(), "Live TCP {pt} length mismatch");
+            got_adv_toast = true;
+        } else if pid == packet_ids::play::clientbound::CONTAINER_SET_SLOT {
+            let cid = r.read_i8().unwrap_or(0);
+            let _sid = r.read_varint().unwrap();
+            let slot = r.read_i16().unwrap();
+            let count = r.read_varint().unwrap_or(0);
+            if cid == 0 && slot == 36 && count > 0 {
+                let item_id = r.read_varint().unwrap_or(0) as u16;
+                if item_id == written_book_id {
+                    got_written_book_slot = true;
+                }
+            }
+        } else if pid == packet_ids::play::clientbound::SET_ENTITY_DATA {
+            let _eid = r.read_varint().unwrap();
+            let idx = r.read_u8().unwrap_or(255);
+            let ser = r.read_varint().unwrap_or(-1);
+            if idx == 0 && ser == 0 {
+                let flags = r.read_i8().unwrap_or(0);
+                if flags == -128 {
+                    got_glide_meta = true;
+                }
+            }
+        } else if pid == packet_ids::play::clientbound::SET_ENTITY_MOTION {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:set_entity_motion");
+            assert_eq!(reenc, raw);
+            got_firework_motion = true;
+        }
+        if got_crystal_removed
+            && got_adv_toast
+            && got_written_book_slot
+            && got_glide_meta
+            && got_firework_motion
+        {
+            break;
+        }
+    }
+    assert!(got_crystal_removed, "Expected End Crystal RemoveEntities upon attack");
+    assert!(got_adv_toast, "Expected oracle-verified UpdateAdvancements toast packet");
+    assert!(got_written_book_slot, "Expected EditBook to sign slot 36 into written_book");
+    assert!(got_glide_meta, "Expected Elytra fall-flying SetEntityData byte(0, 0x80)");
+    assert!(got_firework_motion, "Expected oracle-verified SetEntityMotion firework boost");
 
     let _ = shutdown_tx.send(());
     let _ = server_task.await;

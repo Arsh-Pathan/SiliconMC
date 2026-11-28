@@ -44,20 +44,21 @@ use mc_proto::{
     BossBarColor, BossBarOverlay, ClientCommandAction, ClientIntent, CommandSuggestionEntry,
     ConfigServerbound, Difficulty, DisplaySlot, EntityDataValue, EquipmentSlot, FramedConnection,
     GameProfile, HandshakeIntention, InteractionHand, KnownPack, LoginServerbound,
-    ObjectiveMethod, ObjectiveRenderType, PackedRegistryEntry, PlayExtra2Serverbound,
+    ObjectiveMethod, ObjectiveRenderType, PackedRegistryEntry, PacketWriter, PlayExtra2Serverbound,
     PlayExtra3Serverbound, PlayExtraServerbound, PlayLoginPacket, PlayRespawnPacket,
-    PlayServerbound, PlayerActionType, PlayerTeamParams, SoundSource, StatusServerbound,
-    SwingAnimationType, TeamCollisionRule, TeamColor, TeamVisibility, animate_action,
-    decode_play_extra2_serverbound, decode_play_extra3_serverbound,
-    encode_config_custom_payload_brand, encode_config_finish, encode_config_registry_data,
-    encode_config_select_known_packs, encode_config_update_tags_raw, encode_login_compression,
-    encode_login_disconnect, encode_login_finished, encode_login_hello, encode_play_add_entity,
-    encode_play_animate, encode_play_block_changed_ack, encode_play_block_entity_data,
-    encode_play_block_update, encode_play_boss_event_add, encode_play_boss_event_remove,
-    encode_play_boss_event_update_name, encode_play_boss_event_update_progress,
-    encode_play_boss_event_update_style, encode_play_change_difficulty,
-    encode_play_chunk_batch_finished, encode_play_chunk_batch_start, encode_play_clear_titles,
-    encode_play_command_suggestions, encode_play_container_close,
+    PlayServerbound, PlayerActionType, PlayerTeamParams, RecipeBookEntryWire,
+    RecipeBookSettingsWire, RecipeDisplayWire, SlotDisplayWire,
+    SoundSource, StatusServerbound, SwingAnimationType, TeamCollisionRule, TeamColor,
+    TeamVisibility, animate_action, decode_play_extra2_serverbound,
+    decode_play_extra3_serverbound, encode_config_custom_payload_brand, encode_config_finish,
+    encode_config_registry_data, encode_config_select_known_packs, encode_config_update_tags_raw,
+    encode_login_compression, encode_login_disconnect, encode_login_finished, encode_login_hello,
+    encode_play_add_entity, encode_play_animate, encode_play_block_changed_ack,
+    encode_play_block_entity_data, encode_play_block_update, encode_play_boss_event_add,
+    encode_play_boss_event_remove, encode_play_boss_event_update_name,
+    encode_play_boss_event_update_progress, encode_play_boss_event_update_style,
+    encode_play_change_difficulty, encode_play_chunk_batch_finished, encode_play_chunk_batch_start,
+    encode_play_clear_titles, encode_play_command_suggestions, encode_play_container_close,
     encode_play_container_set_content, encode_play_container_set_data,
     encode_play_container_set_slot, encode_play_disconnect, encode_play_entity_event,
     encode_play_entity_position_sync, encode_play_explode, encode_play_forget_level_chunk,
@@ -65,10 +66,12 @@ use mc_proto::{
     encode_play_keep_alive, encode_play_level_chunk_with_light, encode_play_level_event,
     encode_play_light_update, encode_play_open_screen, encode_play_open_sign_editor,
     encode_play_player_abilities, encode_play_player_combat_kill, encode_play_player_info_add,
-    encode_play_player_info_remove, encode_play_player_position, encode_play_remove_entities,
-    encode_play_remove_mob_effect, encode_play_reset_score, encode_play_set_action_bar_text,
-    encode_play_set_border_size, encode_play_set_chunk_cache_center,
-    encode_play_set_default_spawn, encode_play_set_display_objective, encode_play_set_entity_data,
+    encode_play_player_info_remove, encode_play_player_position, encode_play_recipe_book_add,
+    encode_play_recipe_book_settings, encode_play_remove_entities, encode_play_remove_mob_effect,
+    encode_play_reset_score, encode_play_select_advancements_tab,
+    encode_play_set_action_bar_text, encode_play_set_border_size,
+    encode_play_set_chunk_cache_center, encode_play_set_default_spawn,
+    encode_play_set_display_objective, encode_play_set_entity_data,
     encode_play_set_entity_motion, encode_play_set_equipment, encode_play_set_experience,
     encode_play_set_health, encode_play_set_held_slot, encode_play_set_objective,
     encode_play_set_passengers, encode_play_set_player_team_create,
@@ -76,8 +79,9 @@ use mc_proto::{
     encode_play_set_player_team_remove, encode_play_set_score, encode_play_set_subtitle_text,
     encode_play_set_time, encode_play_set_title_text, encode_play_set_titles_animation,
     encode_play_stop_sound, encode_play_swing_animation, encode_play_system_chat,
-    encode_play_take_item_entity, encode_play_update_mob_effect, encode_status_pong,
-    encode_status_response, offline_player_uuid, player_input_flags, text_component,
+    encode_play_take_item_entity, encode_play_update_mob_effect, encode_play_update_recipes,
+    encode_status_pong, encode_status_response, offline_player_uuid, player_command_action,
+    player_input_flags, text_component,
 };
 use mc_world::{
     Arena, BED_EXPLOSION_POWER, BedInteractResult, BlockEntityKind, BlockWorld,
@@ -183,6 +187,8 @@ struct PlayerEntity {
     last_death: Option<(String, BlockPos)>,
     is_blocking: bool,
     shield_cooldown_ticks: i32,
+    is_fall_flying: bool,
+    recipe_book_settings: RecipeBookSettingsWire,
     center_chunk: ChunkPos,
     loaded_chunks: HashSet<ChunkPos>,
     view_distance: i32,
@@ -599,7 +605,19 @@ impl SimState {
     }
 
     fn announce_advancements(&self, player_name: &str, awarded: Vec<(&'static str, &'static str)>) {
-        if awarded.is_empty() || !self.world.gamerules.show_advancement_messages() {
+        if awarded.is_empty() {
+            return;
+        }
+        // Always sync advancement progress toast packet directly to the unlocking player
+        for (_, other) in self.players.iter() {
+            if other.profile.name == player_name {
+                let sync = other.advancements.encode_sync_packet(false, true);
+                if !sync.is_empty() {
+                    let _ = other.tx.send(sync);
+                }
+            }
+        }
+        if !self.world.gamerules.show_advancement_messages() {
             return;
         }
         for (_, title) in awarded {
@@ -609,6 +627,111 @@ impl SimState {
                     let _ = other.tx.send(pkt.clone());
                 }
             }
+        }
+    }
+
+    fn send_end_boss_entities(&self, tx: &mpsc::UnboundedSender<Vec<u8>>) {
+        let Some(ref fight) = self.dragon_fight else {
+            return;
+        };
+        if !fight.dragon_killed {
+            if let (Some(deid), Some(dtid)) = (
+                fight.dragon_eid,
+                static_registry_protocol_id("minecraft:entity_type", "minecraft:ender_dragon"),
+            ) {
+                let pkt = encode_play_add_entity(
+                    deid,
+                    Uuid::new_v3(&Uuid::NAMESPACE_DNS, b"siliconmc:ender_dragon"),
+                    dtid,
+                    fight.pos,
+                    Vec3::ZERO,
+                    0.0,
+                    fight.yaw,
+                    fight.yaw,
+                    0,
+                );
+                let _ = tx.send(pkt);
+            }
+        }
+        if let Some(ctid) = static_registry_protocol_id("minecraft:entity_type", "minecraft:end_crystal") {
+            for c in &fight.crystals {
+                if c.alive {
+                    let uuid = Uuid::new_v3(
+                        &Uuid::NAMESPACE_DNS,
+                        format!("siliconmc:crystal:{}", c.entity_id).as_bytes(),
+                    );
+                    let pkt = encode_play_add_entity(
+                        c.entity_id,
+                        uuid,
+                        ctid,
+                        c.pos,
+                        Vec3::ZERO,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0,
+                    );
+                    let _ = tx.send(pkt);
+                }
+            }
+        }
+    }
+
+    fn send_recipe_book_init(tx: &mpsc::UnboundedSender<Vec<u8>>, settings: RecipeBookSettingsWire) {
+        let craft_table_id = mc_data::items::item_by_name("minecraft:crafting_table")
+            .map(|i| i.id as i32)
+            .unwrap_or(1);
+        let mut furnace_inputs: Vec<i32> = mc_data::recipes::COOKING_RECIPES
+            .iter()
+            .filter(|r| r.kind == 0)
+            .flat_map(|r| {
+                let s = r.ingredient.start as usize;
+                let e = (s + r.ingredient.len as usize).min(mc_data::recipes::INGREDIENT_POOL.len());
+                mc_data::recipes::INGREDIENT_POOL[s..e].iter().map(|&id| id as i32)
+            })
+            .collect();
+        furnace_inputs.sort_unstable();
+        furnace_inputs.dedup();
+        furnace_inputs.truncate(32);
+        let _ = tx.send(encode_play_update_recipes(
+            &[("minecraft:furnace_input", &furnace_inputs)],
+            &[],
+        ));
+        let _ = tx.send(encode_play_recipe_book_settings(settings));
+
+        // Populate starter crafting recipe entries cleanly so the vanilla Recipe Book displays entries on join.
+        let cat_blocks = static_registry_protocol_id("minecraft:recipe_book_category", "minecraft:crafting_building_blocks").unwrap_or(0);
+        let mut entries = Vec::new();
+        for (idx, r) in mc_data::recipes::SHAPELESS_RECIPES.iter().take(64).enumerate() {
+            let mut ings = Vec::new();
+            for j in 0..r.len as usize {
+                let span = r.ingredients[j];
+                let s = span.start as usize;
+                if span.len > 0 && s < mc_data::recipes::INGREDIENT_POOL.len() {
+                    ings.push(SlotDisplayWire::Item(mc_data::recipes::INGREDIENT_POOL[s] as i32));
+                }
+            }
+            if !ings.is_empty() {
+                entries.push(RecipeBookEntryWire {
+                    id: (idx + 1) as i32,
+                    display: RecipeDisplayWire::CraftingShapeless {
+                        ingredients: ings,
+                        result: SlotDisplayWire::ItemStack {
+                            item_id: r.result_item as i32,
+                            count: r.result_count.max(1) as i32,
+                        },
+                        crafting_station: SlotDisplayWire::Item(craft_table_id),
+                    },
+                    group: None,
+                    category_id: cat_blocks,
+                    requirements: None,
+                    notification: false,
+                    highlight: false,
+                });
+            }
+        }
+        if !entries.is_empty() {
+            let _ = tx.send(encode_play_recipe_book_add(&entries, true));
         }
     }
 
@@ -1897,15 +2020,30 @@ impl SimState {
             .collect();
         if !end_players.is_empty() {
             let d_act = if let Some(ref mut fight) = self.dragon_fight {
-                Some((fight.tick(&end_players, now), fight.boss_progress()))
+                Some((
+                    fight.tick(&end_players, now),
+                    fight.boss_progress(),
+                    fight.dragon_eid,
+                    fight.pos,
+                    fight.yaw,
+                    fight.dragon_killed,
+                ))
             } else {
                 None
             };
-            if let Some((act, dprog)) = d_act {
+            if let Some((act, dprog, deid_opt, dpos, dyaw, killed)) = d_act {
                 let d_uuid = self.dragon_boss_uuid;
+                let sync_pkt = if !killed {
+                    deid_opt.map(|deid| encode_play_entity_position_sync(deid, dpos, dyaw, 0.0, false))
+                } else {
+                    None
+                };
                 for (_, p) in self.players.iter() {
                     if p.dimension == DimensionId::End {
                         let _ = p.tx.send(encode_play_boss_event_update_progress(d_uuid, dprog));
+                        if let Some(ref sp) = sync_pkt {
+                            let _ = p.tx.send(sp.clone());
+                        }
                     }
                 }
                 match act {
@@ -3712,9 +3850,13 @@ impl SimState {
                 0,
             ));
             let pname = p.profile.name.clone();
+            let p_tx = p.tx.clone();
             let awarded = p.advancements.check_dimension_entered(target.name());
             if !awarded.is_empty() {
                 self.announce_advancements(&pname, awarded);
+            }
+            if target == DimensionId::End {
+                self.send_end_boss_entities(&p_tx);
             }
         }
     }
@@ -4415,6 +4557,10 @@ fn process_event(
                 5,
                 15,
             ));
+            SimState::send_recipe_book_init(&tx, RecipeBookSettingsWire::default());
+            if dimension == DimensionId::End {
+                sim.send_end_boss_entities(&tx);
+            }
             let _ = tx.send(encode_play_game_event(13, 0.0));
             if sim.world.raining {
                 let _ = tx.send(encode_play_game_event(1, 0.0));
@@ -4532,6 +4678,13 @@ fn process_event(
                 }
             }
 
+            let advancements = PlayerAdvancements::load(sim.world.world_dir(), profile.uuid);
+            let adv_sync = advancements.encode_sync_packet(true, false);
+            if !adv_sync.is_empty() {
+                let _ = tx.send(adv_sync);
+            }
+            let _ = tx.send(encode_play_select_advancements_tab(Some("minecraft:story/root")));
+
             let join_msg = format!("{} joined the game", profile.name);
             let _ = tx.send(encode_play_system_chat(&join_msg, false).unwrap_or_default());
             for (_, other) in sim.players.iter() {
@@ -4543,7 +4696,6 @@ fn process_event(
             let enchantment_seed =
                 i32::from_be_bytes(profile.uuid.as_bytes()[0..4].try_into().unwrap_or([1, 2, 3, 4]));
             let name = profile.name.clone();
-            let advancements = PlayerAdvancements::load(sim.world.world_dir(), profile.uuid);
             let handle = sim.players.insert(PlayerEntity {
                 entity_id,
                 profile,
@@ -4571,6 +4723,8 @@ fn process_event(
                 last_death: None,
                 is_blocking: false,
                 shield_cooldown_ticks: 0,
+                is_fall_flying: false,
+                recipe_book_settings: RecipeBookSettingsWire::default(),
                 center_chunk,
                 loaded_chunks,
                 view_distance: radius,
@@ -4631,6 +4785,7 @@ fn process_event(
                                 p.fall_distance += prev_y - y;
                             }
                             if on_ground {
+                                p.is_fall_flying = false;
                                 if p.fall_distance > 3.0 {
                                     pending_fall_damage = (p.fall_distance - 3.0).floor() as f32;
                                 }
@@ -4669,6 +4824,7 @@ fn process_event(
                                 p.fall_distance += prev_y - y;
                             }
                             if on_ground {
+                                p.is_fall_flying = false;
                                 if p.fall_distance > 3.0 {
                                     pending_fall_damage = (p.fall_distance - 3.0).floor() as f32;
                                 }
@@ -5302,6 +5458,24 @@ fn process_event(
                                     aslot as i16,
                                     &p.inventory.slots[aslot],
                                 ));
+                            } else if item_name == "minecraft:firework_rocket" && p.is_fall_flying {
+                                let yr = (yaw as f64).to_radians();
+                                let pr = (pitch as f64).to_radians();
+                                let look = Vec3::new(
+                                    -yr.sin() * pr.cos(),
+                                    -pr.sin(),
+                                    yr.cos() * pr.cos(),
+                                );
+                                let boost = Vec3::new(look.x * 1.5, look.y * 1.5, look.z * 1.5);
+                                let _ = p.tx.send(encode_play_set_entity_motion(p.entity_id, boost));
+                                if p.gamemode == 0 {
+                                    if let Some((si, updated)) = p.inventory.consume_one(offhand) {
+                                        let sid = p.inventory.next_state_id();
+                                        let _ = p.tx.send(encode_play_container_set_slot(
+                                            0, sid, si, &updated,
+                                        ));
+                                    }
+                                }
                             } else if let Some(fi) = food_info(held.item_id) {
                                 let always_edible = matches!(
                                     item_name,
@@ -5641,6 +5815,63 @@ fn process_event(
                             let bpkt = encode_play_boss_event_update_progress(wuuid, wprog);
                             for (_, other) in sim.players.iter() {
                                 let _ = other.tx.send(bpkt.clone());
+                            }
+                        }
+                    } else if let Some(ref mut fight) = sim.dragon_fight {
+                        if fight.dragon_eid == Some(target_eid) {
+                            let dact = fight.damage_dragon(attack_dmg);
+                            let dprog = fight.boss_progress();
+                            let duuid = sim.dragon_boss_uuid;
+                            if let DragonAction::Defeated {
+                                xp_reward,
+                                exit_portal_blocks,
+                                ..
+                            } = dact
+                            {
+                                {
+                                    let mut dw = sim.world.as_dim_world(DimensionId::End);
+                                    for (bp, st) in exit_portal_blocks {
+                                        dw.set_block_state(bp, st);
+                                    }
+                                }
+                                let rm_bar = encode_play_boss_event_remove(duuid);
+                                let rm_dragon = encode_play_remove_entities(&[target_eid]);
+                                for (_, p) in sim.players.iter_mut() {
+                                    let _ = p.tx.send(rm_bar.clone());
+                                    if p.dimension == DimensionId::End {
+                                        let _ = p.tx.send(rm_dragon.clone());
+                                        add_experience_points(
+                                            &mut p.xp_level,
+                                            &mut p.xp_progress,
+                                            &mut p.xp_total,
+                                            xp_reward,
+                                        );
+                                        let _ = p.tx.send(encode_play_set_experience(
+                                            p.xp_progress,
+                                            p.xp_level,
+                                            p.xp_total,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let bpkt = encode_play_boss_event_update_progress(duuid, dprog);
+                                for (_, p) in sim.players.iter() {
+                                    if p.dimension == DimensionId::End {
+                                        let _ = p.tx.send(bpkt.clone());
+                                    }
+                                }
+                            }
+                        } else if fight.crystals.iter().any(|c| c.alive && c.entity_id == target_eid) {
+                            let _dact = fight.destroy_crystal(target_eid);
+                            let dprog = fight.boss_progress();
+                            let duuid = sim.dragon_boss_uuid;
+                            let rm_crystal = encode_play_remove_entities(&[target_eid]);
+                            let bpkt = encode_play_boss_event_update_progress(duuid, dprog);
+                            for (_, p) in sim.players.iter() {
+                                if p.dimension == DimensionId::End {
+                                    let _ = p.tx.send(rm_crystal.clone());
+                                    let _ = p.tx.send(bpkt.clone());
+                                }
                             }
                         }
                     }
@@ -6306,14 +6537,34 @@ fn process_event(
                 }
             }
             PlayExtraServerbound::PlayerCommand { action_id, .. } => {
-                if action_id == 0 {
-                    // STOP_SLEEPING
+                if action_id == player_command_action::STOP_SLEEPING {
                     if let Some(eid) = sim.players.get(handle).map(|p| p.entity_id) {
                         if sim.sleep_manager.wake_player(eid) {
                             let pkt = encode_play_animate(eid, animate_action::WAKE_UP);
                             for (_, other) in sim.players.iter() {
                                 let _ = other.tx.send(pkt.clone());
                             }
+                        }
+                    }
+                } else if action_id == player_command_action::START_FALL_FLYING {
+                    let mut flags_sync = None;
+                    if let Some(p) = sim.players.get_mut(handle) {
+                        let wearing_elytra = !p.inventory.slots[6].is_empty()
+                            && item_by_id(p.inventory.slots[6].item_id)
+                                .map(|i| i.name == "minecraft:elytra")
+                                .unwrap_or(false);
+                        if !p.dead && !p.on_ground && wearing_elytra {
+                            p.is_fall_flying = !p.is_fall_flying;
+                            let byte0: i8 = if p.is_fall_flying { -128 } else { 0 };
+                            flags_sync = Some(encode_play_set_entity_data(
+                                p.entity_id,
+                                &[EntityDataValue::Byte(0, byte0)],
+                            ));
+                        }
+                    }
+                    if let Some(pkt) = flags_sync {
+                        for (_, other) in sim.players.iter() {
+                            let _ = other.tx.send(pkt.clone());
                         }
                     }
                 }
@@ -6364,6 +6615,69 @@ fn process_event(
                         p.open_menu = None;
                         let _ = p.tx.send(encode_play_container_close(cid));
                     }
+                }
+            }
+            PlayExtra2Serverbound::EditBook { slot, pages, title } => {
+                let inv_idx = if slot == 40 {
+                    Some(PlayerInventory::OFFHAND_SLOT)
+                } else if (0..9).contains(&slot) {
+                    Some(36 + slot as usize)
+                } else {
+                    None
+                };
+                if let (Some(idx), Some(p)) = (inv_idx, sim.players.get_mut(handle)) {
+                    let cur = &mut p.inventory.slots[idx];
+                    let is_book = !cur.is_empty()
+                        && item_by_id(cur.item_id)
+                            .map(|i| i.name == "minecraft:writable_book")
+                            .unwrap_or(false);
+                    if is_book {
+                        if let Some(book_title) = title {
+                            if let Some(written_info) = mc_data::items::item_by_name("minecraft:written_book") {
+                                cur.item_id = written_info.id;
+                            }
+                            let mut w = PacketWriter::with_capacity(64);
+                            w.write_string(&book_title.chars().take(32).collect::<String>());
+                            w.write_bool(false); // filtered title optional
+                            w.write_string(&p.profile.name);
+                            w.write_varint(0); // generation = original
+                            w.write_varint(pages.len().min(100) as i32);
+                            for page in pages.iter().take(100) {
+                                if w.write_nbt_network(&text_component(page)).is_err() {
+                                    w.write_u8(8);
+                                    w.write_u16(0);
+                                }
+                                w.write_bool(false); // filtered optional
+                            }
+                            w.write_bool(true); // resolved
+                            cur.added_components.retain(|(id, _)| *id != 56 && *id != 57);
+                            cur.added_components.push((57, w.into_bytes()));
+                        } else {
+                            let mut w = PacketWriter::with_capacity(64);
+                            w.write_varint(pages.len().min(100) as i32);
+                            for page in pages.iter().take(100) {
+                                w.write_string(&page.chars().take(1024).collect::<String>());
+                                w.write_bool(false); // filtered optional
+                            }
+                            cur.added_components.retain(|(id, _)| *id != 56);
+                            cur.added_components.push((56, w.into_bytes()));
+                        }
+                        let updated = cur.clone();
+                        let sid = p.inventory.next_state_id();
+                        let _ = p.tx.send(encode_play_container_set_slot(
+                            0,
+                            sid,
+                            idx as i16,
+                            &updated,
+                        ));
+                    }
+                }
+            }
+            PlayExtra2Serverbound::SeenAdvancements { action, tab } => {
+                if let (mc_proto::SeenAdvancementsAction::OpenedTab, Some(t), Some(p)) =
+                    (action, tab, sim.players.get(handle))
+                {
+                    let _ = p.tx.send(encode_play_select_advancements_tab(Some(&t)));
                 }
             }
             _ => {}
@@ -6438,6 +6752,24 @@ fn process_event(
                     let _ = p.tx.send(pkt.clone());
                 }
             }
+            PlayExtra3Serverbound::RecipeBookChangeSettings {
+                book_type,
+                is_open,
+                is_filtering,
+            } => {
+                if let Some(p) = sim.players.get_mut(handle) {
+                    let s = match book_type {
+                        0 => &mut p.recipe_book_settings.crafting,
+                        1 => &mut p.recipe_book_settings.furnace,
+                        2 => &mut p.recipe_book_settings.blast_furnace,
+                        3 => &mut p.recipe_book_settings.smoker,
+                        _ => &mut p.recipe_book_settings.crafting,
+                    };
+                    s.open = is_open;
+                    s.filtering = is_filtering;
+                }
+            }
+            PlayExtra3Serverbound::RecipeBookSeenRecipe { .. } => {}
             _ => {}
         },
 

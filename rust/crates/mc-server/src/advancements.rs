@@ -1,4 +1,9 @@
 use mc_data::WORLD_VERSION;
+use mc_data::items::item_by_name;
+use mc_proto::{
+    AdvancementDisplayInfo, AdvancementFrameType, AdvancementWireEntry,
+    encode_play_update_advancements,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,6 +34,56 @@ pub const VANILLA_STORY_ADVANCEMENTS: &[(&str, &str, &str)] = &[
     ("minecraft:story/enter_the_nether", "entered_nether", "We Need to Go Deeper"),
     ("minecraft:story/enter_the_end", "entered_end", "The End?"),
 ];
+
+/// Build the full Minecraft 26.3 `minecraft:story/*` wire advancement tree for `ClientboundUpdateAdvancementsPacket`.
+pub fn story_advancement_wire_tree() -> Vec<AdvancementWireEntry> {
+    let icon = |item_name: &str| -> i32 {
+        item_by_name(item_name).map(|i| i.id as i32).unwrap_or(1)
+    };
+    let defs: &[(&str, Option<&str>, &str, &str, &str, &str, AdvancementFrameType, f32, f32, bool)] = &[
+        ("minecraft:story/root", None, "crafting_table", "Minecraft", "The heart and story of the game", "minecraft:grass_block", AdvancementFrameType::Task, 0.0, 0.0, false),
+        ("minecraft:story/mine_stone", Some("minecraft:story/root"), "get_stone", "Stone Age", "Mine Stone with your new Pickaxe", "minecraft:wooden_pickaxe", AdvancementFrameType::Task, 1.0, 0.0, true),
+        ("minecraft:story/upgrade_tools", Some("minecraft:story/mine_stone"), "stone_pickaxe", "Getting an Upgrade", "Construct a better Pickaxe", "minecraft:stone_pickaxe", AdvancementFrameType::Task, 2.0, 0.0, true),
+        ("minecraft:story/smelt_iron", Some("minecraft:story/upgrade_tools"), "iron", "Acquire Hardware", "Smelt an Iron Ingot", "minecraft:iron_ingot", AdvancementFrameType::Task, 3.0, 0.0, true),
+        ("minecraft:story/obtain_armor", Some("minecraft:story/smelt_iron"), "iron_chestplate", "Suit Up", "Protect yourself with a piece of iron armor", "minecraft:iron_chestplate", AdvancementFrameType::Task, 4.0, -1.0, true),
+        ("minecraft:story/iron_tools", Some("minecraft:story/smelt_iron"), "iron_pickaxe", "Isn't It Iron Pick", "Upgrade your Pickaxe", "minecraft:iron_pickaxe", AdvancementFrameType::Task, 4.0, 0.0, true),
+        ("minecraft:story/lava_bucket", Some("minecraft:story/smelt_iron"), "lava_bucket", "Hot Stuff", "Fill a Bucket with lava", "minecraft:lava_bucket", AdvancementFrameType::Task, 4.0, 1.0, true),
+        ("minecraft:story/mine_diamond", Some("minecraft:story/iron_tools"), "diamond", "Diamonds!", "Acquire diamonds", "minecraft:diamond", AdvancementFrameType::Task, 5.0, 0.0, true),
+        ("minecraft:story/form_obsidian", Some("minecraft:story/lava_bucket"), "obsidian", "Ice Bucket Challenge", "Obtain a block of Obsidian", "minecraft:obsidian", AdvancementFrameType::Task, 5.0, 1.0, true),
+        ("minecraft:story/shiny_gear", Some("minecraft:story/mine_diamond"), "diamond_chestplate", "Cover Me with Diamonds", "Diamond armor saves lives", "minecraft:diamond_chestplate", AdvancementFrameType::Task, 6.0, -1.0, true),
+        ("minecraft:story/enchant_item", Some("minecraft:story/mine_diamond"), "enchanted_item", "Enchanter", "Enchant an item at an Enchanting Table", "minecraft:enchanted_book", AdvancementFrameType::Task, 6.0, 0.0, true),
+        ("minecraft:story/enter_the_nether", Some("minecraft:story/form_obsidian"), "entered_nether", "We Need to Go Deeper", "Build, light and enter a Nether Portal", "minecraft:flint_and_steel", AdvancementFrameType::Task, 6.0, 1.0, true),
+        ("minecraft:story/enter_the_end", Some("minecraft:story/enter_the_nether"), "entered_end", "The End?", "Locate and enter the End Portal", "minecraft:ender_eye", AdvancementFrameType::Goal, 7.0, 1.0, true),
+    ];
+
+    defs.iter()
+        .map(
+            |&(id, parent, crit, title, desc, icon_name, frame, x, y, show_toast)| {
+                AdvancementWireEntry {
+                    id: id.to_string(),
+                    parent: parent.map(str::to_string),
+                    display: Some(AdvancementDisplayInfo {
+                        title: title.to_string(),
+                        description: desc.to_string(),
+                        icon_item_id: icon(icon_name),
+                        frame,
+                        background: if parent.is_none() {
+                            Some("minecraft:gui/advancements/backgrounds/stone".to_string())
+                        } else {
+                            None
+                        },
+                        show_toast,
+                        hidden: false,
+                    }),
+                    requirements: vec![vec![crit.to_string()]],
+                    sends_telemetry: false,
+                    x,
+                    y,
+                }
+            },
+        )
+        .collect()
+}
 
 fn normalize_mc_id(raw: &str) -> String {
     if raw.contains(':') {
@@ -342,6 +397,36 @@ impl PlayerAdvancements {
         };
         Self::from_json_value(player_uuid, &val).unwrap_or_else(|_| Self::new(player_uuid))
     }
+
+    /// Encode `ClientboundUpdateAdvancementsPacket` syncing the vanilla story tree (`reset = true`
+    /// on join) and/or incremental advancement completion progress (`show_toasts = true` on unlock).
+    pub fn encode_sync_packet(&self, reset: bool, show_toasts: bool) -> Vec<u8> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1_732_710_000_000);
+        let added = if reset {
+            story_advancement_wire_tree()
+        } else {
+            Vec::new()
+        };
+        let mut owned_crits: Vec<(&str, Vec<(&str, Option<i64>)>)> = Vec::new();
+        for (adv_id, entry) in &self.entries {
+            let mut crits = Vec::new();
+            for crit_name in entry.criteria.keys() {
+                crits.push((crit_name.as_str(), Some(now_ms)));
+            }
+            if !crits.is_empty() {
+                owned_crits.push((adv_id.as_str(), crits));
+            }
+        }
+        let progress_refs: Vec<(&str, &[(&str, Option<i64>)])> = owned_crits
+            .iter()
+            .map(|(id, list)| (*id, list.as_slice()))
+            .collect();
+        encode_play_update_advancements(reset, &added, &[], &progress_refs, show_toasts)
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -435,5 +520,16 @@ mod tests {
         assert!(loaded.has_done("minecraft:story/enter_the_nether"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn encodes_story_advancement_tree_and_progress_sync() {
+        let mut adv = PlayerAdvancements::new(Uuid::new_v4());
+        adv.check_item_obtained("minecraft:diamond");
+        let full = adv.encode_sync_packet(true, false);
+        assert!(!full.is_empty());
+        let delta = adv.encode_sync_packet(false, true);
+        assert!(!delta.is_empty());
+        assert!(full.len() > delta.len());
     }
 }
