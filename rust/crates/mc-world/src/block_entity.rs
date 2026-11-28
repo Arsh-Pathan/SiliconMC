@@ -35,6 +35,15 @@ pub enum BlockEntityKind {
         is_dropper: bool,
         items: Vec<ItemStack>, // 9 slots
     },
+    ShulkerBox {
+        items: Vec<ItemStack>, // 27 slots
+    },
+    Beacon {
+        state: crate::BeaconState,
+    },
+    Jukebox {
+        state: crate::JukeboxState,
+    },
     Sign {
         front_lines: [String; 4],
         back_lines: [String; 4],
@@ -123,6 +132,33 @@ impl BlockEntity {
         }
     }
 
+    pub fn new_shulker_box(pos: BlockPos) -> Self {
+        Self {
+            pos,
+            kind: BlockEntityKind::ShulkerBox {
+                items: vec![ItemStack::EMPTY; 27],
+            },
+        }
+    }
+
+    pub fn new_beacon(pos: BlockPos) -> Self {
+        Self {
+            pos,
+            kind: BlockEntityKind::Beacon {
+                state: crate::BeaconState::new(),
+            },
+        }
+    }
+
+    pub fn new_jukebox(pos: BlockPos) -> Self {
+        Self {
+            pos,
+            kind: BlockEntityKind::Jukebox {
+                state: crate::JukeboxState::default(),
+            },
+        }
+    }
+
     pub fn new_sign(pos: BlockPos) -> Self {
         Self {
             pos,
@@ -152,6 +188,9 @@ impl BlockEntity {
                     "minecraft:dispenser"
                 }
             }
+            BlockEntityKind::ShulkerBox { .. } => "minecraft:shulker_box",
+            BlockEntityKind::Beacon { .. } => "minecraft:beacon",
+            BlockEntityKind::Jukebox { .. } => "minecraft:jukebox",
             BlockEntityKind::Sign { .. } => "minecraft:sign",
             BlockEntityKind::Raw { id, .. } => id.as_str(),
         }
@@ -173,6 +212,9 @@ impl BlockEntity {
             } else {
                 block_entity_types::DISPENSER
             }),
+            BlockEntityKind::ShulkerBox { .. } => Some(block_entity_types::SHULKER_BOX),
+            BlockEntityKind::Beacon { .. } => Some(block_entity_types::BEACON),
+            BlockEntityKind::Jukebox { .. } => Some(block_entity_types::JUKEBOX),
             BlockEntityKind::Sign { .. } => Some(block_entity_types::SIGN),
             BlockEntityKind::Raw { id, .. } => {
                 mc_data::static_registry_protocol_id("minecraft:block_entity_type", id)
@@ -186,9 +228,13 @@ impl BlockEntity {
             | BlockEntityKind::Barrel { items }
             | BlockEntityKind::Furnace { items, .. }
             | BlockEntityKind::Hopper { items, .. }
-            | BlockEntityKind::Dispenser { items, .. } => Some(items),
+            | BlockEntityKind::Dispenser { items, .. }
+            | BlockEntityKind::ShulkerBox { items } => Some(items),
             BlockEntityKind::BrewingStand { state } => Some(&state.slots),
-            BlockEntityKind::Sign { .. } | BlockEntityKind::Raw { .. } => None,
+            BlockEntityKind::Beacon { .. }
+            | BlockEntityKind::Jukebox { .. }
+            | BlockEntityKind::Sign { .. }
+            | BlockEntityKind::Raw { .. } => None,
         }
     }
 
@@ -198,14 +244,21 @@ impl BlockEntity {
             | BlockEntityKind::Barrel { items }
             | BlockEntityKind::Furnace { items, .. }
             | BlockEntityKind::Hopper { items, .. }
-            | BlockEntityKind::Dispenser { items, .. } => Some(items),
+            | BlockEntityKind::Dispenser { items, .. }
+            | BlockEntityKind::ShulkerBox { items } => Some(items),
             BlockEntityKind::BrewingStand { state } => Some(&mut state.slots),
-            BlockEntityKind::Sign { .. } | BlockEntityKind::Raw { .. } => None,
+            BlockEntityKind::Beacon { .. }
+            | BlockEntityKind::Jukebox { .. }
+            | BlockEntityKind::Sign { .. }
+            | BlockEntityKind::Raw { .. } => None,
         }
     }
 
     /// Exact Minecraft `AbstractContainerMenu.getRedstoneSignalFromContainer` analog output (0..=15).
     pub fn comparator_signal(&self) -> u8 {
+        if let BlockEntityKind::Jukebox { state } = &self.kind {
+            return state.comparator_signal();
+        }
         let Some(slots) = self.items_slice() else {
             return 0;
         };
@@ -248,6 +301,12 @@ impl BlockEntity {
             | BlockEntityKind::Barrel { items }
             | BlockEntityKind::Hopper { items, .. }
             | BlockEntityKind::Dispenser { items, .. } => (0..items.len()).collect(),
+            BlockEntityKind::ShulkerBox { items } => {
+                if !crate::shulker_box_may_place(item) {
+                    return false;
+                }
+                (0..items.len()).collect()
+            }
             BlockEntityKind::BrewingStand { .. } => {
                 if from_top {
                     vec![3]
@@ -255,7 +314,10 @@ impl BlockEntity {
                     vec![0, 1, 2, 4]
                 }
             }
-            BlockEntityKind::Sign { .. } | BlockEntityKind::Raw { .. } => return false,
+            BlockEntityKind::Beacon { .. }
+            | BlockEntityKind::Jukebox { .. }
+            | BlockEntityKind::Sign { .. }
+            | BlockEntityKind::Raw { .. } => return false,
         };
         let Some(slots) = self.items_slice_mut() else {
             return false;
@@ -290,9 +352,13 @@ impl BlockEntity {
             BlockEntityKind::Chest { items }
             | BlockEntityKind::Barrel { items }
             | BlockEntityKind::Hopper { items, .. }
-            | BlockEntityKind::Dispenser { items, .. } => (0..items.len()).collect(),
+            | BlockEntityKind::Dispenser { items, .. }
+            | BlockEntityKind::ShulkerBox { items } => (0..items.len()).collect(),
             BlockEntityKind::BrewingStand { .. } => vec![0, 1, 2],
-            BlockEntityKind::Sign { .. } | BlockEntityKind::Raw { .. } => return None,
+            BlockEntityKind::Beacon { .. }
+            | BlockEntityKind::Jukebox { .. }
+            | BlockEntityKind::Sign { .. }
+            | BlockEntityKind::Raw { .. } => return None,
         };
         let slots = self.items_slice_mut()?;
         for idx in allowed_slots {
@@ -483,8 +549,31 @@ impl BlockEntity {
                 bn.insert("keepPacked", NbtTag::Byte(0));
                 return bn;
             }
-            BlockEntityKind::Dispenser { items, .. } => {
+            BlockEntityKind::Dispenser { items, .. }
+            | BlockEntityKind::ShulkerBox { items } => {
                 c.insert("Items", save_items_nbt(items));
+            }
+            BlockEntityKind::Beacon { state } => {
+                let mut bn = state.save_to_nbt();
+                bn.insert("x", NbtTag::Int(self.pos.x));
+                bn.insert("y", NbtTag::Int(self.pos.y));
+                bn.insert("z", NbtTag::Int(self.pos.z));
+                bn.insert("keepPacked", NbtTag::Byte(0));
+                return bn;
+            }
+            BlockEntityKind::Jukebox { state } => {
+                if !state.record.is_empty() {
+                    if let Some(info) = item_by_id(state.record.item_id) {
+                        let mut rec = NbtCompound::new();
+                        rec.insert("id", NbtTag::String(info.name.to_string()));
+                        rec.insert("count", NbtTag::Int(1));
+                        c.insert("RecordItem", NbtTag::Compound(rec));
+                    }
+                }
+                c.insert(
+                    "ticks_since_song_started",
+                    NbtTag::Long(state.ticks_since_song_started as i64),
+                );
             }
             BlockEntityKind::Sign {
                 front_lines,
@@ -548,6 +637,26 @@ impl BlockEntity {
                 is_dropper: true,
                 items: load_items_nbt(c, 9),
             },
+            "minecraft:shulker_box" => BlockEntityKind::ShulkerBox {
+                items: load_items_nbt(c, 27),
+            },
+            "minecraft:beacon" => BlockEntityKind::Beacon {
+                state: crate::BeaconState::load_from_nbt(c),
+            },
+            "minecraft:jukebox" => {
+                let mut state = crate::JukeboxState::default();
+                if let Some(rec) = c.get_compound("RecordItem") {
+                    if let Some(name) = rec.get_string("id") {
+                        if let Some(st) = ItemStack::from_name(name, 1) {
+                            let _ = state.insert_disc(st);
+                        }
+                    }
+                }
+                if let Some(ticks) = c.get_long("ticks_since_song_started") {
+                    state.ticks_since_song_started = ticks.max(0) as u32;
+                }
+                BlockEntityKind::Jukebox { state }
+            }
             "minecraft:sign" | "minecraft:hanging_sign" => BlockEntityKind::Sign {
                 front_lines: load_sign_text_nbt(c.get_compound("front_text")),
                 back_lines: load_sign_text_nbt(c.get_compound("back_text")),

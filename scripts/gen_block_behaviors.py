@@ -111,6 +111,12 @@ def classify_kind(block_name: str, props: dict[str, str]) -> int:
         return 36
     if block_name.endswith("_bed") and "part" in props:
         return 37
+    if block_name == "minecraft:beacon":
+        return 38
+    if block_name == "minecraft:shulker_box" or block_name.endswith("_shulker_box"):
+        return 39
+    if block_name == "minecraft:jukebox":
+        return 40
     return 0
 
 
@@ -396,6 +402,9 @@ def main() -> None:
         "pub const KIND_SMITHING_TABLE: u8 = 35;",
         "pub const KIND_STONECUTTER: u8 = 36;",
         "pub const KIND_BED: u8 = 37;",
+        "pub const KIND_BEACON: u8 = 38;",
+        "pub const KIND_SHULKER_BOX: u8 = 39;",
+        "pub const KIND_JUKEBOX: u8 = 40;",
         "",
         f"pub const WATER_STATES: [u32; 16] = [{', '.join(str(x) for x in water_states)}];",
         f"pub const LAVA_STATES: [u32; 16] = [{', '.join(str(x) for x in lava_states)}];",

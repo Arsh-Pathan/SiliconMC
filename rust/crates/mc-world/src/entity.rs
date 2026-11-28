@@ -224,7 +224,7 @@ impl WorldEntity {
                     // Deterministic pseudo-random wandering decision
                     let h = tick_seed
                         .wrapping_mul(6364136223846793005)
-                        .wrapping_add(self.entity_id as u64 * 1442695040888963407);
+                        .wrapping_add((self.entity_id as u64).wrapping_mul(1442695040888963407));
                     if (h & 3) == 0 {
                         *wander_dir = (0.0, 0.0);
                         *ai_cooldown = 30 + ((h >> 8) % 40) as u16;

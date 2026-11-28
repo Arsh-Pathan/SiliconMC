@@ -1,6 +1,7 @@
 pub mod arena;
 pub mod bit_storage;
 pub mod block_entity;
+pub mod boss_fights;
 pub mod chunk;
 pub mod container;
 pub mod dispenser_bed;
@@ -18,10 +19,12 @@ pub mod region;
 pub mod structure;
 pub mod tick_scheduler;
 pub mod workstations;
+pub mod world_mechanics;
 
 pub use arena::*;
 pub use bit_storage::*;
 pub use block_entity::*;
+pub use boss_fights::*;
 pub use chunk::*;
 pub use container::*;
 pub use dispenser_bed::*;
@@ -39,3 +42,4 @@ pub use region::*;
 pub use structure::*;
 pub use tick_scheduler::*;
 pub use workstations::*;
+pub use world_mechanics::*;
