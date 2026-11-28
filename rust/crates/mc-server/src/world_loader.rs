@@ -2,8 +2,9 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use mc_data::block_behaviors::{
-    KIND_BARREL, KIND_BLAST_FURNACE, KIND_BREWING_STAND, KIND_CHEST, KIND_DISPENSER, KIND_DROPPER,
-    KIND_FURNACE, KIND_HOPPER, KIND_SIGN, KIND_SMOKER, block_behavior,
+    KIND_BARREL, KIND_BEACON, KIND_BLAST_FURNACE, KIND_BREWING_STAND, KIND_CHEST, KIND_DISPENSER,
+    KIND_DROPPER, KIND_FURNACE, KIND_HOPPER, KIND_JUKEBOX, KIND_SHULKER_BOX, KIND_SIGN, KIND_SMOKER,
+    block_behavior,
 };
 use mc_data::recipes::{COOK_BLASTING, COOK_SMELTING, COOK_SMOKING};
 use mc_data::{BlockStateId, LoadedDatapacks, WORLD_VERSION};
@@ -378,6 +379,40 @@ impl WorldStore {
         chunk.get_block((pos.x & 15) as usize, pos.y, (pos.z & 15) as usize)
     }
 
+    pub fn get_block_in(&mut self, dim: DimensionId, pos: BlockPos) -> BlockStateId {
+        let cp = pos.chunk_pos();
+        let chunk = self.get_or_load_chunk_in(dim, cp);
+        chunk.get_block((pos.x & 15) as usize, pos.y, (pos.z & 15) as usize)
+    }
+
+    pub fn set_block_in(
+        &mut self,
+        dim: DimensionId,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> Option<BlockStateId> {
+        let cp = pos.chunk_pos();
+        let _ = self.get_or_load_chunk_in(dim, cp);
+        let map = match dim {
+            DimensionId::Overworld => &mut self.chunks,
+            DimensionId::Nether => &mut self.nether_chunks,
+            DimensionId::End => &mut self.end_chunks,
+        };
+        let chunk = map.get_mut(&cp)?;
+        let old = chunk.set_block((pos.x & 15) as usize, pos.y, (pos.z & 15) as usize, state)?;
+        if old.block_name() != state.block_name() {
+            chunk.block_entities.remove(&pos);
+            if let Some(be) = Self::default_block_entity(pos, state) {
+                chunk.block_entities.insert(pos, be);
+            }
+        }
+        Some(old)
+    }
+
+    pub fn as_dim_world(&mut self, dim: DimensionId) -> DimBlockWorld<'_> {
+        DimBlockWorld { store: self, dim }
+    }
+
     pub fn relight_block(&mut self, pos: BlockPos) -> DirtyLightSections {
         let cp = pos.chunk_pos();
         let _ = self.get_or_load_chunk(cp);
@@ -419,6 +454,9 @@ impl WorldStore {
             KIND_DISPENSER => Some(BlockEntity::new_dispenser(pos, false)),
             KIND_DROPPER => Some(BlockEntity::new_dispenser(pos, true)),
             KIND_SIGN => Some(BlockEntity::new_sign(pos)),
+            KIND_BEACON => Some(BlockEntity::new_beacon(pos)),
+            KIND_SHULKER_BOX => Some(BlockEntity::new_shulker_box(pos)),
+            KIND_JUKEBOX => Some(BlockEntity::new_jukebox(pos)),
             _ => None,
         }
     }
@@ -518,6 +556,85 @@ impl WorldStore {
             }
         }
         updates
+    }
+
+    /// Tick loaded Jukeboxes (record playback counters) and Beacons (recompute pyramid level
+    /// every 80 ticks when clear sky exists). Returns `(dim, pos, level, primary, secondary)`
+    /// for each active beacon that pulsed this tick.
+    pub fn tick_jukeboxes_and_beacons(&mut self) -> Vec<(DimensionId, BlockPos, i32, Option<String>, Option<String>)> {
+        let pulse_beacons = self.game_time % 80 == 0;
+        let mut active_beacons = Vec::new();
+        let mut candidate_beacons = Vec::new();
+
+        for (dim, chunks_map) in [
+            (DimensionId::Overworld, &mut self.chunks),
+            (DimensionId::Nether, &mut self.nether_chunks),
+            (DimensionId::End, &mut self.end_chunks),
+        ] {
+            for chunk in chunks_map.values_mut() {
+                let mut chunk_dirty = false;
+                for (&pos, be) in chunk.block_entities.iter_mut() {
+                    match &mut be.kind {
+                        BlockEntityKind::Jukebox { state } => {
+                            if state.tick() {
+                                chunk_dirty = true;
+                            }
+                        }
+                        BlockEntityKind::Beacon { state } if pulse_beacons => {
+                            candidate_beacons.push((dim, pos, state.primary_effect.clone(), state.secondary_effect.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+                if chunk_dirty {
+                    chunk.dirty = true;
+                }
+            }
+        }
+
+        for (dim, pos, _, _) in candidate_beacons {
+            let max_y = match dim {
+                DimensionId::Overworld => 319,
+                DimensionId::Nether => 127,
+                DimensionId::End => 255,
+            };
+            let (level, clear_sky) = {
+                let mut dw = self.as_dim_world(dim);
+                let lvl = mc_world::compute_beacon_level(&mut dw, pos);
+                let sky = if lvl > 0 {
+                    mc_world::beacon_has_clear_sky(&mut dw, pos, max_y)
+                } else {
+                    false
+                };
+                (lvl, sky)
+            };
+            let effective_level = if clear_sky { level } else { 0 };
+            let map = match dim {
+                DimensionId::Overworld => &mut self.chunks,
+                DimensionId::Nether => &mut self.nether_chunks,
+                DimensionId::End => &mut self.end_chunks,
+            };
+            if let Some(chunk) = map.get_mut(&pos.chunk_pos())
+                && let Some(be) = chunk.block_entities.get_mut(&pos)
+                && let BlockEntityKind::Beacon { state } = &mut be.kind
+            {
+                if state.levels != effective_level {
+                    state.levels = effective_level;
+                    chunk.dirty = true;
+                }
+                if state.levels > 0 {
+                    active_beacons.push((
+                        dim,
+                        pos,
+                        state.levels as i32,
+                        state.primary_effect.clone(),
+                        state.secondary_effect.clone(),
+                    ));
+                }
+            }
+        }
+
+        active_beacons
     }
 
     /// Return the per-dimension Entity `.mca` region store (`<dim_dir>/entities/r.<rx>.<rz>.mca`).
@@ -810,5 +927,40 @@ impl BlockWorld for WorldStore {
         self.get_block_entity(pos)
             .map(|be| be.comparator_signal())
             .unwrap_or(0)
+    }
+}
+
+/// Dimension-scoped adapter implementing `mc_world::BlockWorld` for `Overworld`, `Nether`, or `End`.
+pub struct DimBlockWorld<'a> {
+    pub store: &'a mut WorldStore,
+    pub dim: DimensionId,
+}
+
+impl BlockWorld for DimBlockWorld<'_> {
+    fn get_block_state(&mut self, pos: BlockPos) -> BlockStateId {
+        self.store.get_block_in(self.dim, pos)
+    }
+
+    fn set_block_state(&mut self, pos: BlockPos, state: BlockStateId) -> bool {
+        self.store.set_block_in(self.dim, pos, state).is_some()
+    }
+
+    fn container_comparator_signal(&self, pos: BlockPos) -> u8 {
+        if self.dim == DimensionId::Overworld {
+            self.store
+                .get_block_entity(pos)
+                .map(|be| be.comparator_signal())
+                .unwrap_or(0)
+        } else {
+            let map = match self.dim {
+                DimensionId::Overworld => &self.store.chunks,
+                DimensionId::Nether => &self.store.nether_chunks,
+                DimensionId::End => &self.store.end_chunks,
+            };
+            map.get(&pos.chunk_pos())
+                .and_then(|c| c.block_entities.get(&pos))
+                .map(|be| be.comparator_signal())
+                .unwrap_or(0)
+        }
     }
 }

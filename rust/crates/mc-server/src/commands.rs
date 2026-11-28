@@ -108,12 +108,16 @@ pub fn build_commands_packet() -> Vec<u8> {
 pub enum CommandAction {
     Reply(String),
     SetGamemode(i32),
-    Teleport(Vec3),
+    Teleport {
+        target: Option<String>,
+        pos: Vec3,
+    },
     SetBlock {
         pos: BlockPos,
         state: BlockStateId,
     },
     Give {
+        target: Option<String>,
         item_id: u16,
         item_name: &'static str,
         count: u32,
@@ -128,7 +132,9 @@ pub enum CommandAction {
         entity_type: String,
         pos: Vec3,
     },
-    KillEntities,
+    KillEntities {
+        target: Option<String>,
+    },
     SwitchDimension(String),
     Op(String),
     Deop(String),
@@ -150,6 +156,11 @@ pub enum CommandAction {
         pos: BlockPos,
         rotation_deg: i32,
     },
+    PlaceJigsaw {
+        pool: String,
+        max_depth: usize,
+        pos: BlockPos,
+    },
     SetWeather {
         raining: bool,
         thundering: bool,
@@ -161,11 +172,14 @@ pub enum CommandAction {
         is_levels: bool,
     },
     EffectGive {
+        target: Option<String>,
         effect: String,
         seconds: i32,
         amplifier: i32,
     },
-    EffectClear,
+    EffectClear {
+        target: Option<String>,
+    },
     StopServer,
 }
 
@@ -289,15 +303,17 @@ pub fn parse_command(raw: &str, sender_pos: Vec3) -> CommandAction {
                 );
             }
             match parts[1].to_ascii_lowercase().as_str() {
-                "clear" => CommandAction::EffectClear,
+                "clear" => CommandAction::EffectClear {
+                    target: parts.get(2).map(|s| (*s).to_string()),
+                },
                 "give" => {
                     if parts.len() < 3 {
                         return CommandAction::Reply(
-                            "Usage: /effect give <effect> [seconds] [amplifier]".into(),
+                            "Usage: /effect give [target] <effect> [seconds] [amplifier]".into(),
                         );
                     }
                     // Support optional player selector before effect name
-                    let (eff_idx, sec_idx, amp_idx) = if parts.len() >= 4
+                    let (target, eff_idx, sec_idx, amp_idx) = if parts.len() >= 4
                         && (parts[2].starts_with('@')
                             || mc_data::static_registry_protocol_id(
                                 "minecraft:mob_effect",
@@ -305,9 +321,9 @@ pub fn parse_command(raw: &str, sender_pos: Vec3) -> CommandAction {
                             )
                             .is_none())
                     {
-                        (3, 4, 5)
+                        (Some(parts[2].to_string()), 3, 4, 5)
                     } else {
-                        (2, 3, 4)
+                        (None, 2, 3, 4)
                     };
                     let effect = normalize_mc_id(parts[eff_idx]);
                     let seconds = parts
@@ -321,6 +337,7 @@ pub fn parse_command(raw: &str, sender_pos: Vec3) -> CommandAction {
                         .unwrap_or(0)
                         .clamp(0, 255);
                     CommandAction::EffectGive {
+                        target,
                         effect,
                         seconds,
                         amplifier,
@@ -332,7 +349,9 @@ pub fn parse_command(raw: &str, sender_pos: Vec3) -> CommandAction {
         "list" => CommandAction::ListPlayers,
         "seed" => CommandAction::Seed,
         "biome" => CommandAction::Biome,
-        "kill" => CommandAction::KillEntities,
+        "kill" => CommandAction::KillEntities {
+            target: parts.get(1).map(|s| (*s).to_string()),
+        },
         "dimension" | "dim" => {
             if parts.len() < 2 {
                 return CommandAction::Reply("Usage: /dimension <overworld|the_nether|the_end>".into());
@@ -401,15 +420,51 @@ pub fn parse_command(raw: &str, sender_pos: Vec3) -> CommandAction {
             }
         }
         "place" => {
-            if parts.len() < 3 || !parts[1].eq_ignore_ascii_case("template") {
+            if parts.len() < 3 {
                 return CommandAction::Reply(
-                    "Usage: /place template <id> [x y z] [0|90|180|270]".into(),
+                    "Usage: /place <template <id> [x y z] [0|90|180|270] | jigsaw <pool> [depth] [x y z]>".into(),
                 );
             }
-            let template_id = parts[2].to_string();
             let ox = sender_pos.x.floor() as i32;
             let oy = sender_pos.y.floor() as i32;
             let oz = sender_pos.z.floor() as i32;
+            if parts[1].eq_ignore_ascii_case("jigsaw") {
+                let pool = normalize_mc_id(parts[2]);
+                let (max_depth, pos_idx) = if parts
+                    .get(3)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .is_some()
+                {
+                    (parts[3].parse::<usize>().unwrap().clamp(1, 7), 4)
+                } else {
+                    (4, 3)
+                };
+                let pos = if parts.len() >= pos_idx + 3 {
+                    match (
+                        parse_block_coord(parts[pos_idx], ox),
+                        parse_block_coord(parts[pos_idx + 1], oy),
+                        parse_block_coord(parts[pos_idx + 2], oz),
+                    ) {
+                        (Ok(x), Ok(y), Ok(z)) => BlockPos::new(x, y, z),
+                        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                            return CommandAction::Reply(e);
+                        }
+                    }
+                } else {
+                    BlockPos::new(ox, oy, oz)
+                };
+                return CommandAction::PlaceJigsaw {
+                    pool,
+                    max_depth,
+                    pos,
+                };
+            }
+            if !parts[1].eq_ignore_ascii_case("template") {
+                return CommandAction::Reply(
+                    "Usage: /place <template <id> [x y z] [0|90|180|270] | jigsaw <pool> [depth] [x y z]>".into(),
+                );
+            }
+            let template_id = parts[2].to_string();
             let pos = if parts.len() >= 6 {
                 match (
                     parse_block_coord(parts[3], ox),
@@ -471,16 +526,33 @@ pub fn parse_command(raw: &str, sender_pos: Vec3) -> CommandAction {
             CommandAction::SetGamemode(gm)
         }
         "tp" | "teleport" => {
-            if parts.len() < 4 {
-                return CommandAction::Reply("Usage: /tp <x> <y> <z>".into());
-            }
-            match (
-                parse_coord(parts[1], sender_pos.x),
-                parse_coord(parts[2], sender_pos.y),
-                parse_coord(parts[3], sender_pos.z),
-            ) {
-                (Ok(x), Ok(y), Ok(z)) => CommandAction::Teleport(Vec3::new(x, y, z)),
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => CommandAction::Reply(e),
+            if parts.len() == 5 {
+                let target = Some(parts[1].to_string());
+                match (
+                    parse_coord(parts[2], sender_pos.x),
+                    parse_coord(parts[3], sender_pos.y),
+                    parse_coord(parts[4], sender_pos.z),
+                ) {
+                    (Ok(x), Ok(y), Ok(z)) => CommandAction::Teleport {
+                        target,
+                        pos: Vec3::new(x, y, z),
+                    },
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => CommandAction::Reply(e),
+                }
+            } else if parts.len() == 4 {
+                match (
+                    parse_coord(parts[1], sender_pos.x),
+                    parse_coord(parts[2], sender_pos.y),
+                    parse_coord(parts[3], sender_pos.z),
+                ) {
+                    (Ok(x), Ok(y), Ok(z)) => CommandAction::Teleport {
+                        target: None,
+                        pos: Vec3::new(x, y, z),
+                    },
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => CommandAction::Reply(e),
+                }
+            } else {
+                CommandAction::Reply("Usage: /tp [target] <x> <y> <z>".into())
             }
         }
         "setblock" => {
@@ -506,13 +578,15 @@ pub fn parse_command(raw: &str, sender_pos: Vec3) -> CommandAction {
         }
         "give" => {
             if parts.len() < 2 {
-                return CommandAction::Reply("Usage: /give <item> [count]".into());
+                return CommandAction::Reply("Usage: /give [target] <item> [count]".into());
             }
             // Support both `/give <item> [count]` and vanilla `/give <target> <item> [count]`
-            let (item_arg, count_arg) = if parts.len() >= 3 && item_by_name(&normalize_mc_id(parts[1])).is_none() {
-                (parts[2], parts.get(3).copied())
+            let (target, item_arg, count_arg) = if parts.len() >= 3
+                && (parts[1].starts_with('@') || item_by_name(&normalize_mc_id(parts[1])).is_none())
+            {
+                (Some(parts[1].to_string()), parts[2], parts.get(3).copied())
             } else {
-                (parts[1], parts.get(2).copied())
+                (None, parts[1], parts.get(2).copied())
             };
             let full_id = normalize_mc_id(item_arg);
             let Some(info) = item_by_name(&full_id) else {
@@ -526,6 +600,7 @@ pub fn parse_command(raw: &str, sender_pos: Vec3) -> CommandAction {
                 },
             };
             CommandAction::Give {
+                target,
                 item_id: info.id,
                 item_name: info.name,
                 count,

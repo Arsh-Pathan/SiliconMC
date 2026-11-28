@@ -1,13 +1,17 @@
 use mc_data::recipes::menu_types;
-use mc_data::{BlockStateId, PROTOCOL_VERSION, VERSION_NAME, default_state_id, packet_ids};
+use mc_data::{
+    BlockStateId, PROTOCOL_VERSION, VERSION_NAME, default_state_id, packet_ids,
+    static_registry_protocol_id,
+};
 use mc_math::{BlockPos, Vec3};
 use mc_oracle::{OracleClient, with_oracle};
 use mc_proto::{
     BlockHitResult, ClientCommandAction, ClientIntent, Direction, FramedConnection,
     HandshakeIntention, HashedStack, InteractionHand, PacketReader, PacketWriter, PlayerActionType,
-    encode_serverbound_chat_command, encode_serverbound_client_command,
-    encode_serverbound_container_click, encode_serverbound_container_close,
-    encode_serverbound_interact, encode_serverbound_player_action, encode_serverbound_player_input,
+    encode_sb_command_suggestion, encode_sb_set_beacon, encode_serverbound_chat_command,
+    encode_serverbound_client_command, encode_serverbound_container_click,
+    encode_serverbound_container_close, encode_serverbound_interact,
+    encode_serverbound_player_action, encode_serverbound_player_input,
     encode_serverbound_rename_item, encode_serverbound_set_creative_mode_slot,
     encode_serverbound_sign_update, encode_serverbound_use_item, encode_serverbound_use_item_on,
     player_input_flags,
@@ -57,6 +61,13 @@ fn encode_serverbound_move_pos(x: f64, y: f64, z: f64) -> Vec<u8> {
     w.write_f64(y);
     w.write_f64(z);
     w.write_u8(1); // on_ground
+    w.into_bytes()
+}
+
+fn encode_sb_set_carried_item(slot: i16) -> Vec<u8> {
+    let mut w = PacketWriter::new();
+    w.write_varint(packet_ids::play::serverbound::SET_CARRIED_ITEM);
+    w.write_i16(slot);
     w.into_bytes()
 }
 
@@ -306,7 +317,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     // Client 2 should receive EntityPositionSync + SystemChat (verified with Java oracle!)
     let mut got_pos_sync = false;
     let mut got_chat = false;
-    for _ in 0..15 {
+    for _ in 0..800 {
         let raw = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             c2.read_raw_packet(),
@@ -370,7 +381,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     let mut got_torch_place = false;
     let mut got_light_update = false;
     let mut got_ack = false;
-    for _ in 0..25 {
+    for _ in 0..2000 {
         let raw = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             c1.read_raw_packet(),
@@ -435,7 +446,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     let mut got_break_air = false;
     let mut got_setblock_stone = false;
     let mut got_saved_msg = false;
-    for _ in 0..30 {
+    for _ in 0..800 {
         let raw = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             c1.read_raw_packet(),
@@ -502,7 +513,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     let mut got_lit_lamp = false;
     let mut got_pig_spawn = false;
     let mut got_pig_meta = false;
-    for _ in 0..80 {
+    for _ in 0..800 {
         let raw = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             c1.read_raw_packet(),
@@ -615,7 +626,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     let mut open_screens_verified = 0usize;
     let mut got_furnace_data = false;
     let mut got_furnace_lit = false;
-    for _ in 0..120 {
+    for _ in 0..800 {
         let raw = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             c1.read_raw_packet(),
@@ -669,7 +680,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     let mut got_hurt = false;
     let mut got_death_health = false;
     let mut got_death_event = false;
-    for _ in 0..80 {
+    for _ in 0..800 {
         let raw = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             c1.read_raw_packet(),
@@ -716,7 +727,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     .await
     .unwrap();
     let mut got_respawn = false;
-    for _ in 0..40 {
+    for _ in 0..800 {
         let raw = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             c1.read_raw_packet(),
@@ -744,7 +755,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
             .unwrap();
         let mut saw_dim_respawn = false;
         let mut saw_dim_chunk = false;
-        for _ in 0..80 {
+        for _ in 0..800 {
             let raw = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 c1.read_raw_packet(),
@@ -893,7 +904,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     let mut got_hopper_screen = false;
     let mut got_obsidian = false;
     let mut got_equipped_chest = false;
-    for _ in 0..160 {
+    for _ in 0..800 {
         let raw = tokio::time::timeout(
             std::time::Duration::from_secs(4),
             c1.read_raw_packet(),
@@ -1744,6 +1755,308 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
         e2e_world.join("entities").join("r.0.0.mca").is_file(),
         "Expected Minecraft 26.3 entities/r.0.0.mca to be saved on /save-all!"
     );
+
+    // 15. Shulker Box (open + anti-nesting), Jukebox (insert + StopSound eject),
+    //     Wither T-pattern boss spawn, Beacon 3x3 pyramid + SetBeacon, and /worldborder!
+    c1.write_raw_packet(&encode_serverbound_chat_command("tp @p 16 -60 12"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("gamemode creative"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 16 -60 10 shulker_box"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(16, -60, 10),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        140,
+    ))
+    .await
+    .unwrap();
+
+    let mut shulker_cid = None;
+    for _ in 0..2000 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::OPEN_SCREEN {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:open_screen");
+            assert_eq!(reenc, raw);
+            let cid = r.read_varint().unwrap();
+            let mtype = r.read_varint().unwrap();
+            if mtype == menu_types::SHULKER_BOX {
+                shulker_cid = Some(cid);
+                break;
+            }
+        }
+    }
+    let scid = shulker_cid.expect("Expected Shulker Box OpenScreen!");
+    c1.write_raw_packet(&encode_serverbound_container_close(scid))
+        .await
+        .unwrap();
+
+    // Jukebox: give music_disc_cat, insert -> LevelEvent 1010, eject -> StopSound!
+    let disc_stack = ItemStack::from_name("minecraft:music_disc_cat", 1).unwrap();
+    c1.write_raw_packet(&encode_sb_set_carried_item(0)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &disc_stack))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 17 -60 10 jukebox"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(17, -60, 10),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        141,
+    ))
+    .await
+    .unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(17, -60, 10),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        142,
+    ))
+    .await
+    .unwrap();
+
+    // Wither T-pattern: build T base + 2 skulls, then place middle skull via UseItemOn
+    let skull_stack = ItemStack::from_name("minecraft:wither_skeleton_skull", 1).unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &skull_stack))
+        .await
+        .unwrap();
+    for cmd in [
+        "difficulty normal",
+        "setblock 25 -60 10 soul_sand",
+        "setblock 24 -59 10 soul_sand",
+        "setblock 25 -59 10 soul_sand",
+        "setblock 26 -59 10 soul_sand",
+        "setblock 24 -58 10 wither_skeleton_skull",
+        "setblock 26 -58 10 wither_skeleton_skull",
+    ] {
+        c1.write_raw_packet(&encode_serverbound_chat_command(cmd))
+            .await
+            .unwrap();
+    }
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(25, -59, 10),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        143,
+    ))
+    .await
+    .unwrap();
+
+    // Beacon 3x3 iron pyramid + beacon + SetBeacon + WorldBorder
+    for cmd in [
+        "fill 29 -61 9 31 -61 11 iron_block",
+        "setblock 30 -60 10 beacon",
+        "worldborder set 500",
+    ] {
+        c1.write_raw_packet(&encode_serverbound_chat_command(cmd))
+            .await
+            .unwrap();
+    }
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(30, -60, 10),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        144,
+    ))
+    .await
+    .unwrap();
+    let speed_id = static_registry_protocol_id("minecraft:mob_effect", "minecraft:speed").unwrap();
+    c1.write_raw_packet(&encode_sb_set_beacon(Some(speed_id), None))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_command_suggestion(99, "/wor"))
+        .await
+        .unwrap();
+
+    let wither_type_id =
+        static_registry_protocol_id("minecraft:entity_type", "minecraft:wither").unwrap();
+    let mut got_jukebox_play = false;
+    let mut got_stop_sound = false;
+    let mut got_wither_add = false;
+    let mut got_beacon_screen = false;
+    let mut got_border_size = false;
+    let mut got_cmd_sugg = false;
+    for _ in 0..5000 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::LEVEL_EVENT {
+            let ev = r.read_i32().unwrap();
+            if ev == 1010 {
+                got_jukebox_play = true;
+            }
+        } else if pid == packet_ids::play::clientbound::STOP_SOUND {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:stop_sound");
+            assert_eq!(reenc, raw);
+            got_stop_sound = true;
+        } else if pid == packet_ids::play::clientbound::ADD_ENTITY {
+            let _eid = r.read_varint().unwrap();
+            let _uuid = r.read_uuid().unwrap();
+            let etype = r.read_varint().unwrap();
+            if etype == wither_type_id {
+                got_wither_add = true;
+            }
+        } else if pid == packet_ids::play::clientbound::OPEN_SCREEN {
+            let _cid = r.read_varint().unwrap();
+            let mtype = r.read_varint().unwrap();
+            if mtype == menu_types::BEACON {
+                got_beacon_screen = true;
+            }
+        } else if pid == packet_ids::play::clientbound::SET_BORDER_SIZE {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:set_border_size");
+            assert_eq!(reenc, raw);
+            got_border_size = true;
+        } else if pid == packet_ids::play::clientbound::COMMAND_SUGGESTIONS {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:command_suggestions");
+            assert_eq!(reenc, raw);
+            got_cmd_sugg = true;
+        }
+        if got_jukebox_play
+            && got_stop_sound
+            && got_wither_add
+            && got_beacon_screen
+            && got_border_size
+            && got_cmd_sugg
+        {
+            break;
+        }
+    }
+    assert!(got_jukebox_play, "Expected Jukebox record playback LevelEvent(1010)");
+    assert!(got_stop_sound, "Expected oracle-verified StopSound on Jukebox eject");
+    assert!(got_wither_add, "Expected Wither Boss AddEntity from T-pattern placement");
+    assert!(got_beacon_screen, "Expected Beacon OpenScreen");
+    assert!(got_border_size, "Expected oracle-verified SetBorderSize from /worldborder");
+    assert!(got_cmd_sugg, "Expected oracle-verified CommandSuggestions");
+
+    // 16. Jigsaw structure command, Survival Death Screen (PlayerCombatKill), & End Dragon Fight!
+    for cmd in [
+        "place jigsaw minecraft:village/plains/town_centers 2 50 -60 50",
+        "gamemode survival",
+        "kill @p",
+    ] {
+        c1.write_raw_packet(&encode_serverbound_chat_command(cmd))
+            .await
+            .unwrap();
+    }
+
+    let mut got_jigsaw_chat = false;
+    let mut got_combat_kill = false;
+    for _ in 0..10_000 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::SYSTEM_CHAT {
+            if let Ok(mc_nbt::NbtTag::String(s)) = r.read_nbt_network() {
+                if s.contains("Placed jigsaw minecraft:village/plains/town_centers") {
+                    got_jigsaw_chat = true;
+                }
+            }
+        } else if pid == packet_ids::play::clientbound::PLAYER_COMBAT_KILL {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:player_combat_kill");
+            assert_eq!(reenc, raw);
+            got_combat_kill = true;
+        }
+        if got_jigsaw_chat && got_combat_kill {
+            break;
+        }
+    }
+    assert!(got_jigsaw_chat, "Expected /place jigsaw assembly success message");
+    assert!(got_combat_kill, "Expected oracle-verified PlayerCombatKill on /kill @p");
+
+    // Respawn & enter The End to trigger EndDragonFight BossBar!
+    c1.write_raw_packet(&encode_serverbound_client_command(ClientCommandAction::PerformRespawn))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("dimension the_end"))
+        .await
+        .unwrap();
+
+    let mut got_end_respawn = false;
+    let mut got_dragon_boss = false;
+    for _ in 0..10_000 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::RESPAWN {
+            got_end_respawn = true;
+        } else if pid == packet_ids::play::clientbound::BOSS_EVENT {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:boss_event");
+            assert_eq!(reenc, raw);
+            got_dragon_boss = true;
+        }
+        if got_end_respawn && got_dragon_boss {
+            break;
+        }
+    }
+    assert!(got_end_respawn, "Expected Respawn into minecraft:the_end");
+    assert!(got_dragon_boss, "Expected Ender Dragon BossEvent upon entering The End");
 
     let _ = shutdown_tx.send(());
     let _ = server_task.await;

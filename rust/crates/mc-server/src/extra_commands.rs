@@ -23,6 +23,7 @@ pub const EXTRA_COMMAND_NAMES: &[&str] = &[
     "difficulty",
     "enchant",
     "advancement",
+    "worldborder",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +179,11 @@ pub enum ExtraCommandAction {
         /// `None` represents `everything`.
         advancement_id: Option<String>,
     },
+    WorldBorderGet,
+    WorldBorderSet {
+        /// Stored as `f64::to_bits` to preserve `Eq` on `ExtraCommandAction`.
+        size_bits: u64,
+    },
 }
 
 fn normalize_mc_id(raw: &str) -> String {
@@ -273,7 +279,33 @@ pub fn parse_extra_command(raw: &str, sender_pos: Vec3) -> Option<ExtraCommandAc
         "difficulty" => Some(parse_difficulty(&parts[1..])),
         "enchant" => Some(parse_enchant(&parts[1..])),
         "advancement" => Some(parse_advancement(&parts[1..])),
+        "worldborder" => Some(parse_worldborder(&parts[1..])),
         _ => None,
+    }
+}
+
+fn parse_worldborder(args: &[&str]) -> ExtraCommandAction {
+    if args.is_empty() {
+        return ExtraCommandAction::Reply("Usage: /worldborder <get | set <distance>>".into());
+    }
+    match args[0].to_ascii_lowercase().as_str() {
+        "get" => ExtraCommandAction::WorldBorderGet,
+        "set" => {
+            let Some(raw_size) = args.get(1) else {
+                return ExtraCommandAction::Reply("Usage: /worldborder set <distance>".into());
+            };
+            match raw_size.parse::<f64>() {
+                Ok(v) if v.is_finite() && (1.0..=59_999_968.0).contains(&v) => {
+                    ExtraCommandAction::WorldBorderSet {
+                        size_bits: v.to_bits(),
+                    }
+                }
+                _ => ExtraCommandAction::Reply(format!(
+                    "Invalid world border size '{raw_size}' (must be 1..=59999968)"
+                )),
+            }
+        }
+        other => ExtraCommandAction::Reply(format!("Unknown /worldborder subcommand: {other}")),
     }
 }
 

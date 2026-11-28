@@ -4,6 +4,7 @@ pub mod auth;
 pub mod commands;
 pub mod config;
 pub mod extra_commands;
+pub mod gameplay_extras;
 pub mod gamerules;
 pub mod jsonrpc;
 pub mod live_entities;
