@@ -317,6 +317,9 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
         "minecraft:game_event",
         "minecraft:set_chunk_cache_center",
         "minecraft:tab_list",
+        "minecraft:change_difficulty",
+        "minecraft:server_data",
+        "minecraft:update_attributes",
         "minecraft:update_recipes",
         "minecraft:recipe_book_add",
         "minecraft:update_advancements",
@@ -2639,6 +2642,96 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     assert!(got_empty_bucket, "Expected water_bucket placement to convert slot 36 into bucket");
     assert!(got_totem_event, "Expected Totem EntityEvent(35) on lethal fall");
     assert!(got_postmortal_adv, "Expected Postmortal UpdateAdvancements toast on Totem use");
+
+    // 20. Wave 3 Parity Integration: Potion drinking (Swiftness -> UpdateMobEffect + UpdateAttributes + glass_bottle)
+    //     and Milk Bucket clearing (RemoveMobEffect + bucket)
+    let swift_potion = mc_world::make_potion_stack("minecraft:potion", "minecraft:swiftness").unwrap();
+    c1.write_raw_packet(&encode_sb_change_game_mode(1)).await.unwrap();
+    c1.write_raw_packet(&encode_sb_set_carried_item(0)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &swift_potion))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_change_game_mode(0)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item(InteractionHand::MainHand, 180, 0.0, 0.0))
+        .await
+        .unwrap();
+
+    let glass_bottle_id = mc_data::items::item_by_name("minecraft:glass_bottle").unwrap().id;
+    let mut got_speed_effect = false;
+    let mut got_speed_attr = false;
+    let mut got_glass_bottle = false;
+    for _ in 0..500 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::UPDATE_MOB_EFFECT {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:update_mob_effect");
+            assert_eq!(reenc, raw);
+            got_speed_effect = true;
+        } else if pid == packet_ids::play::clientbound::UPDATE_ATTRIBUTES {
+            let (pt, _, reenc) =
+                with_oracle(|o| o.packet_roundtrip("play", "clientbound", &raw)).unwrap();
+            assert_eq!(pt, "minecraft:update_attributes");
+            assert_eq!(reenc, raw);
+            got_speed_attr = true;
+        } else if pid == packet_ids::play::clientbound::CONTAINER_SET_SLOT {
+            let cid = r.read_i8().unwrap_or(0);
+            let _sid = r.read_varint().unwrap();
+            let slot = r.read_i16().unwrap();
+            let cnt = r.read_varint().unwrap_or(0);
+            if cid == 0 && slot == 36 && cnt > 0 && r.read_varint().unwrap_or(0) == glass_bottle_id as i32 {
+                got_glass_bottle = true;
+            }
+        }
+        if got_speed_effect && got_speed_attr && got_glass_bottle {
+            break;
+        }
+    }
+    assert!(got_speed_effect, "Expected UpdateMobEffect after drinking swiftness potion");
+    assert!(got_speed_attr, "Expected oracle-verified UpdateAttributes for Speed modifier");
+    assert!(got_glass_bottle, "Expected slot 36 to become glass_bottle after drinking potion");
+
+    let milk_bucket = ItemStack::from_name("minecraft:milk_bucket", 1).unwrap();
+    c1.write_raw_packet(&encode_sb_change_game_mode(1)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &milk_bucket))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_change_game_mode(0)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item(InteractionHand::MainHand, 181, 0.0, 0.0))
+        .await
+        .unwrap();
+
+    let mut got_remove_effect = false;
+    let mut got_milk_empty = false;
+    for _ in 0..500 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::REMOVE_MOB_EFFECT {
+            got_remove_effect = true;
+        } else if pid == packet_ids::play::clientbound::CONTAINER_SET_SLOT {
+            let cid = r.read_i8().unwrap_or(0);
+            let _sid = r.read_varint().unwrap();
+            let slot = r.read_i16().unwrap();
+            let cnt = r.read_varint().unwrap_or(0);
+            if cid == 0 && slot == 36 && cnt > 0 && r.read_varint().unwrap_or(0) == empty_bucket_id as i32 {
+                got_milk_empty = true;
+            }
+        }
+        if got_remove_effect && got_milk_empty {
+            break;
+        }
+    }
+    assert!(got_remove_effect, "Expected RemoveMobEffect after drinking milk_bucket");
+    assert!(got_milk_empty, "Expected slot 36 to become bucket after drinking milk_bucket");
 
     let _ = shutdown_tx.send(());
     let _ = server_task.await;
