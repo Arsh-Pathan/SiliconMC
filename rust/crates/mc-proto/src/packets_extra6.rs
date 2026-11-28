@@ -266,6 +266,18 @@ pub enum PlayExtra6Serverbound {
     ChatSessionUpdate {
         raw: Vec<u8>,
     },
+    TestInstanceBlockAction {
+        pos: BlockPos,
+        action: i32,
+        test: Option<String>,
+        size_x: i32,
+        size_y: i32,
+        size_z: i32,
+        rotation: i32,
+        ignore_entities: bool,
+        status: i32,
+        error_message: Option<NbtTag>,
+    },
 }
 
 pub fn decode_play_extra6_serverbound(
@@ -319,6 +331,38 @@ pub fn decode_play_extra6_serverbound(
                 raw: body.to_vec(),
             },
         )),
+        packet_ids::play::serverbound::TEST_INSTANCE_BLOCK_ACTION => {
+            let pos = r.read_block_pos()?;
+            let action = r.read_varint()?;
+            let test = if r.read_bool()? {
+                Some(r.read_string(32767)?)
+            } else {
+                None
+            };
+            let size_x = r.read_varint()?;
+            let size_y = r.read_varint()?;
+            let size_z = r.read_varint()?;
+            let rotation = r.read_varint()?;
+            let ignore_entities = r.read_bool()?;
+            let status = r.read_varint()?;
+            let error_message = if r.read_bool()? {
+                Some(r.read_nbt_network()?)
+            } else {
+                None
+            };
+            Ok(Some(PlayExtra6Serverbound::TestInstanceBlockAction {
+                pos,
+                action,
+                test,
+                size_x,
+                size_y,
+                size_z,
+                rotation,
+                ignore_entities,
+                status,
+                error_message,
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -362,6 +406,44 @@ pub fn encode_sb_debug_subscription_request(ids: &[i32]) -> Vec<u8> {
         w.write_varint(id);
     }
     w.into_bytes()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sb_test_instance_block_action(
+    pos: BlockPos,
+    action: i32,
+    test: Option<&str>,
+    size: (i32, i32, i32),
+    rotation: i32,
+    ignore_entities: bool,
+    status: i32,
+    error_message: Option<&str>,
+) -> Result<Vec<u8>, ProtoError> {
+    let mut w = PacketWriter::with_capacity(64);
+    w.write_varint(packet_ids::play::serverbound::TEST_INSTANCE_BLOCK_ACTION);
+    w.write_block_pos(pos);
+    w.write_varint(action);
+    match test {
+        Some(t) => {
+            w.write_bool(true);
+            w.write_string(t);
+        }
+        None => w.write_bool(false),
+    }
+    w.write_varint(size.0);
+    w.write_varint(size.1);
+    w.write_varint(size.2);
+    w.write_varint(rotation);
+    w.write_bool(ignore_entities);
+    w.write_varint(status);
+    match error_message {
+        Some(msg) => {
+            w.write_bool(true);
+            w.write_nbt_network(&text_component(msg))?;
+        }
+        None => w.write_bool(false),
+    }
+    Ok(w.into_bytes())
 }
 
 #[cfg(test)]
@@ -482,5 +564,22 @@ mod tests {
                 subscription_ids: vec![0]
             })
         );
+
+        let sb_ti = encode_sb_test_instance_block_action(
+            BlockPos::new(3, 64, -2),
+            1,
+            Some("minecraft:always_pass"),
+            (5, 5, 5),
+            0,
+            false,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_oracle_roundtrip("play", "serverbound", "minecraft:test_instance_block_action", &sb_ti);
+        assert!(matches!(
+            decode_frame(&sb_ti).unwrap(),
+            Some(PlayExtra6Serverbound::TestInstanceBlockAction { .. })
+        ));
     }
 }

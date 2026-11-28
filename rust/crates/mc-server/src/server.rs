@@ -3587,7 +3587,9 @@ impl SimState {
         let mut dropped_item: Option<(Vec3, Vec3, ItemStack)> = None;
 
         if container_id == 0 {
+            let mut crafted_item: Option<&'static str> = None;
             if let Some(p) = self.players.get_mut(handle) {
+                let before_out = p.inventory.slots[0].clone();
                 let is_creative = p.gamemode == 1;
                 let res = apply_container_click(
                     &mut p.inventory.slots,
@@ -3600,6 +3602,14 @@ impl SimState {
                     36,
                     is_creative,
                 );
+                if slot_num == 0
+                    && !before_out.is_empty()
+                    && (p.inventory.slots[0].is_empty()
+                        || p.inventory.slots[0].count < before_out.count
+                        || p.inventory.slots[0].item_id != before_out.item_id)
+                {
+                    crafted_item = item_by_id(before_out.item_id).map(|i| i.name);
+                }
                 if let Some(item) = res.dropped {
                     let yaw_rad = (p.yaw as f64).to_radians();
                     dropped_item = Some((
@@ -3615,6 +3625,9 @@ impl SimState {
                     &p.inventory.slots,
                     &p.inventory.carried,
                 ));
+            }
+            if let Some(cname) = crafted_item {
+                self.award_player_advancements(handle, |adv| adv.check_item_obtained(cname));
             }
         } else {
             let menu_opt = self.players.get(handle).and_then(|p| p.open_menu.clone());
@@ -3750,6 +3763,11 @@ impl SimState {
                                     && !flat[slot_num as usize].is_empty()
                                     && !shulker_box_may_place(&flat[slot_num as usize])));
 
+                        let before_res_slot = match &menu {
+                            OpenMenu::CraftingTable { .. } => flat.first().cloned(),
+                            OpenMenu::Furnace { .. } => flat.get(2).cloned(),
+                            _ => None,
+                        };
                         let res_dropped = if blocked_shulker {
                             None
                         } else {
@@ -3766,6 +3784,23 @@ impl SimState {
                             )
                             .dropped
                         };
+                        let mut output_taken: Option<(&'static str, i32)> = None;
+                        if let Some(before) = before_res_slot {
+                            let res_idx = if matches!(menu, OpenMenu::Furnace { .. }) { 2 } else { 0 };
+                            if slot_num == res_idx as i16 && !before.is_empty() {
+                                let after_cnt = flat.get(res_idx).map(|s| if s.is_empty() || s.item_id != before.item_id { 0 } else { s.count }).unwrap_or(0);
+                                if after_cnt < before.count {
+                                    if let Some(name) = item_by_id(before.item_id).map(|i| i.name) {
+                                        let xp = if matches!(menu, OpenMenu::Furnace { .. }) {
+                                            2 * (before.count - after_cnt) as i32
+                                        } else {
+                                            0
+                                        };
+                                        output_taken = Some((name, xp));
+                                    }
+                                }
+                            }
+                        }
 
                         // Write back top slots to EnderChest, BlockEntity, Beacon payment, or CraftingTable
                         if let OpenMenu::Beacon { ref mut payment, .. } = menu {
@@ -3809,6 +3844,19 @@ impl SimState {
 
                         if let Some(bp) = block_pos {
                             self.sync_open_block_container(bp);
+                        }
+                        if let Some((out_name, xp)) = output_taken {
+                            if xp > 0 {
+                                if let Some(p) = self.players.get_mut(handle) {
+                                    add_experience_points(&mut p.xp_level, &mut p.xp_progress, &mut p.xp_total, xp);
+                                    let _ = p.tx.send(encode_play_set_experience(
+                                        p.xp_progress,
+                                        p.xp_level,
+                                        p.xp_total,
+                                    ));
+                                }
+                            }
+                            self.award_player_advancements(handle, |adv| adv.check_item_obtained(out_name));
                         }
                     }
                 }
@@ -5044,17 +5092,28 @@ fn stream_chunks_for_player(
     p: &mut PlayerEntity,
     overworld_tickets: &mut ChunkTicketManager,
 ) {
+    stream_chunks_for_player_ex(p, overworld_tickets, false);
+}
+
+fn stream_chunks_for_player_ex(
+    p: &mut PlayerEntity,
+    overworld_tickets: &mut ChunkTicketManager,
+    force: bool,
+) {
     let new_center = ChunkPos::new(
         (p.pos.x.floor() as i32) >> 4,
         (p.pos.z.floor() as i32) >> 4,
     );
-    if new_center == p.center_chunk {
+    if new_center == p.center_chunk && !force {
         return;
     }
+    let center_changed = new_center != p.center_chunk;
     p.center_chunk = new_center;
-    let _ = p
-        .tx
-        .send(encode_play_set_chunk_cache_center(new_center.x, new_center.z));
+    if center_changed {
+        let _ = p
+            .tx
+            .send(encode_play_set_chunk_cache_center(new_center.x, new_center.z));
+    }
     let r = p.view_distance;
     for dz in -r..=r {
         for dx in -r..=r {
@@ -6024,6 +6083,22 @@ fn process_event(
                                                 10,
                                             ));
                                         }
+                                        if !silk_touch {
+                                            let ore_xp = match bname {
+                                                "minecraft:coal_ore" | "minecraft:deepslate_coal_ore" | "minecraft:nether_gold_ore" => 1,
+                                                "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" | "minecraft:lapis_ore" | "minecraft:deepslate_lapis_ore" | "minecraft:nether_quartz_ore" => 3,
+                                                "minecraft:diamond_ore" | "minecraft:deepslate_diamond_ore" | "minecraft:emerald_ore" | "minecraft:deepslate_emerald_ore" => 5,
+                                                _ => 0,
+                                            };
+                                            if ore_xp > 0 {
+                                                add_experience_points(&mut p.xp_level, &mut p.xp_progress, &mut p.xp_total, ore_xp);
+                                                let _ = p.tx.send(encode_play_set_experience(
+                                                    p.xp_progress,
+                                                    p.xp_level,
+                                                    p.xp_total,
+                                                ));
+                                            }
+                                        }
                                         if let Some(be) = removed_be {
                                             if let Some(items) = be.items_slice() {
                                                 for st in items {
@@ -6418,12 +6493,102 @@ fn process_event(
                                                     &p.inventory.slots[slot_idx],
                                                 ));
                                                 let aw = p.advancements.check_item_obtained(new_item);
-                                                let pname = p.profile.name.clone();
                                                 let sync = p.advancements.encode_sync_packet(false, true);
                                                 if !sync.is_empty() {
                                                     let _ = p.tx.send(sync);
                                                 }
-                                                let _ = (pname, aw);
+                                                let _ = aw;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if held_name.ends_with("_axe") {
+                                let short = clicked_name.strip_prefix("minecraft:").unwrap_or(clicked_name);
+                                if !short.starts_with("stripped_")
+                                    && (short.ends_with("_log")
+                                        || short.ends_with("_wood")
+                                        || short.ends_with("_stem")
+                                        || short.ends_with("_hyphae")
+                                        || short == "bamboo_block")
+                                {
+                                    let mut nbt = hit_st.to_nbt();
+                                    nbt.insert("Name", NbtTag::String(format!("minecraft:stripped_{short}")));
+                                    if let Some(ns) = lookup_block_state_from_nbt(&nbt) {
+                                        if sim.world.set_block_and_relight(hit.pos, ns).is_some() {
+                                            block_changes.push((hit.pos, ns));
+                                            if p.gamemode == 0 {
+                                                let sidx = if offhand { PlayerInventory::OFFHAND_SLOT } else { p.inventory.held_slot_index() };
+                                                let tool = &mut p.inventory.slots[sidx];
+                                                if SimState::apply_item_durability(tool, 1, now) || !tool.is_empty() {
+                                                    let st_sync = tool.clone();
+                                                    let sid = p.inventory.next_state_id();
+                                                    let _ = p.tx.send(encode_play_container_set_slot(0, sid, sidx as i16, &st_sync));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if held_name.ends_with("_shovel")
+                                && matches!(clicked_name, "minecraft:grass_block" | "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:podzol" | "minecraft:mycelium")
+                                && sim.world.get_block(hit.pos.offset(0, 1, 0)).is_air()
+                            {
+                                if let Some(ns) = mc_data::default_state_id("minecraft:dirt_path") {
+                                    if sim.world.set_block_and_relight(hit.pos, ns).is_some() {
+                                        block_changes.push((hit.pos, ns));
+                                        if p.gamemode == 0 {
+                                            let sidx = if offhand { PlayerInventory::OFFHAND_SLOT } else { p.inventory.held_slot_index() };
+                                            let tool = &mut p.inventory.slots[sidx];
+                                            if SimState::apply_item_durability(tool, 1, now) || !tool.is_empty() {
+                                                let st_sync = tool.clone();
+                                                let sid = p.inventory.next_state_id();
+                                                let _ = p.tx.send(encode_play_container_set_slot(0, sid, sidx as i16, &st_sync));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if held_name.ends_with("_hoe")
+                                && matches!(clicked_name, "minecraft:grass_block" | "minecraft:dirt" | "minecraft:dirt_path" | "minecraft:coarse_dirt")
+                                && sim.world.get_block(hit.pos.offset(0, 1, 0)).is_air()
+                            {
+                                let next_name = if clicked_name == "minecraft:coarse_dirt" { "minecraft:dirt" } else { "minecraft:farmland" };
+                                if let Some(ns) = mc_data::default_state_id(next_name) {
+                                    if sim.world.set_block_and_relight(hit.pos, ns).is_some() {
+                                        block_changes.push((hit.pos, ns));
+                                        if p.gamemode == 0 {
+                                            let sidx = if offhand { PlayerInventory::OFFHAND_SLOT } else { p.inventory.held_slot_index() };
+                                            let tool = &mut p.inventory.slots[sidx];
+                                            if SimState::apply_item_durability(tool, 1, now) || !tool.is_empty() {
+                                                let st_sync = tool.clone();
+                                                let sid = p.inventory.next_state_id();
+                                                let _ = p.tx.send(encode_play_container_set_slot(0, sid, sidx as i16, &st_sync));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if held_name == "minecraft:bone_meal"
+                                && matches!(clicked_name, "minecraft:wheat" | "minecraft:carrots" | "minecraft:potatoes" | "minecraft:beetroots" | "minecraft:melon_stem" | "minecraft:pumpkin_stem")
+                            {
+                                let mut nbt = hit_st.to_nbt();
+                                let cur_age: u8 = nbt
+                                    .get_compound("Properties")
+                                    .and_then(|pr| pr.get_string("age"))
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0);
+                                let max_age = if clicked_name == "minecraft:beetroots" { 3 } else { 7 };
+                                if cur_age < max_age {
+                                    let next_age = (cur_age + 2).min(max_age);
+                                    let mut props = nbt.get_compound("Properties").cloned().unwrap_or_default();
+                                    props.insert("age", NbtTag::String(next_age.to_string()));
+                                    nbt.insert("Properties", NbtTag::Compound(props));
+                                    if let Some(ns) = lookup_block_state_from_nbt(&nbt) {
+                                        if sim.world.set_block_and_relight(hit.pos, ns).is_some() {
+                                            block_changes.push((hit.pos, ns));
+                                            pending_level_events.push((1505, hit.pos, 0));
+                                            if p.gamemode == 0 {
+                                                if let Some((si, updated)) = p.inventory.consume_one(offhand) {
+                                                    let sid = p.inventory.next_state_id();
+                                                    let _ = p.tx.send(encode_play_container_set_slot(0, sid, si, &updated));
+                                                }
                                             }
                                         }
                                     }
@@ -6549,7 +6714,45 @@ fn process_event(
                                 "minecraft:bow" => Some(("minecraft:arrow", 2.2, 6.0, false)),
                                 _ => None,
                             };
-                            if let Some((proj_kind, speed, dmg, consume_self)) = throw_spec {
+                            if item_name == "minecraft:bow" {
+                                let enchants = read_item_enchantments(&held);
+                                let power_lvl = enchants
+                                    .iter()
+                                    .find(|(n, _)| n == "minecraft:power")
+                                    .map(|(_, l)| *l as f32)
+                                    .unwrap_or(0.0);
+                                let infinity = enchants.iter().any(|(n, l)| n == "minecraft:infinity" && *l > 0);
+                                let arrow_id = mc_data::items::item_by_name("minecraft:arrow").map(|i| i.id).unwrap_or(0);
+                                let arrow_slot = (9..=45usize).find(|&i| {
+                                    let st = &p.inventory.slots[i];
+                                    !st.is_empty() && st.item_id == arrow_id
+                                });
+                                if p.gamemode != 0 || arrow_slot.is_some() {
+                                    if p.gamemode == 0 && !infinity {
+                                        if let Some(asi) = arrow_slot {
+                                            if p.inventory.slots[asi].count <= 1 {
+                                                p.inventory.slots[asi] = ItemStack::EMPTY;
+                                            } else {
+                                                p.inventory.slots[asi].count -= 1;
+                                            }
+                                            let ast = p.inventory.slots[asi].clone();
+                                            let sid = p.inventory.next_state_id();
+                                            let _ = p.tx.send(encode_play_container_set_slot(0, sid, asi as i16, &ast));
+                                        }
+                                    }
+                                    if p.gamemode == 0 {
+                                        let tool = &mut p.inventory.slots[slot_idx];
+                                        if SimState::apply_item_durability(tool, 1, now) || !tool.is_empty() {
+                                            let st = tool.clone();
+                                            let sid = p.inventory.next_state_id();
+                                            let _ = p.tx.send(encode_play_container_set_slot(0, sid, slot_idx as i16, &st));
+                                        }
+                                    }
+                                    let eye = Vec3::new(p.pos.x, p.pos.y + 1.52, p.pos.z);
+                                    let bow_dmg = 6.0 + if power_lvl > 0.0 { 1.5 * power_lvl } else { 0.0 };
+                                    pending_projectiles.push(("minecraft:arrow", p.entity_id, eye, yaw, pitch, 2.5, bow_dmg));
+                                }
+                            } else if let Some((proj_kind, speed, dmg, consume_self)) = throw_spec {
                                 let eye = Vec3::new(p.pos.x, p.pos.y + 1.52, p.pos.z);
                                 pending_projectiles.push((
                                     proj_kind,
@@ -8140,6 +8343,63 @@ fn process_event(
                     }
                 }
             }
+            PlayExtra3Serverbound::PickItemFromEntity { entity_id, .. } => {
+                let egg_name = sim.entities.iter().find_map(|(_, e)| {
+                    if e.entity_id == entity_id {
+                        if let EntityKind::Mob { ref type_name, .. } = e.kind {
+                            let short = type_name.strip_prefix("minecraft:").unwrap_or(type_name);
+                            Some(format!("minecraft:{short}_spawn_egg"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if let Some(item) = egg_name.and_then(|n| ItemStack::from_name(&n, 1)) {
+                    if let Some(p) = sim.players.get_mut(handle) {
+                        if p.gamemode == 1 {
+                            let hotbar = p.inventory.held_slot_index();
+                            p.inventory.slots[hotbar] = item;
+                            let sid = p.inventory.next_state_id();
+                            let _ = p.tx.send(encode_play_container_set_slot(
+                                0,
+                                sid,
+                                hotbar as i16,
+                                &p.inventory.slots[hotbar],
+                            ));
+                        }
+                    }
+                }
+            }
+            PlayExtra3Serverbound::SetCommandBlock {
+                pos,
+                command,
+                mode,
+                track_output,
+                conditional,
+                automatic,
+            } => {
+                let allowed = sim
+                    .players
+                    .get(handle)
+                    .map(|p| p.gamemode == 1 || sim.admin.is_op(&p.profile.name))
+                    .unwrap_or(false);
+                if allowed {
+                    if let Some(be) = sim.world.ensure_block_entity(pos) {
+                        let mut c = NbtCompound::new();
+                        c.insert("Command", NbtTag::String(command));
+                        c.insert("Mode", NbtTag::Int(mode as i32));
+                        c.insert("TrackOutput", NbtTag::Byte(i8::from(track_output)));
+                        c.insert("conditional", NbtTag::Byte(i8::from(conditional)));
+                        c.insert("auto", NbtTag::Byte(i8::from(automatic)));
+                        be.kind = BlockEntityKind::Raw {
+                            id: "minecraft:command_block".into(),
+                            nbt: c,
+                        };
+                    }
+                }
+            }
             PlayExtra3Serverbound::ChangeDifficulty { difficulty } => {
                 sim.world.difficulty = difficulty as i32;
                 let pkt = encode_play_change_difficulty(difficulty, false);
@@ -8207,7 +8467,7 @@ fn process_event(
             PlayExtra4Serverbound::ClientInformation { view_distance, .. } => {
                 if let Some(p) = sim.players.get_mut(handle) {
                     p.view_distance = (view_distance as i32).clamp(2, 32);
-                    stream_chunks_for_player(p, &mut sim.overworld_tickets);
+                    stream_chunks_for_player_ex(p, &mut sim.overworld_tickets, true);
                 }
             }
             PlayExtra4Serverbound::PlayerLoaded => {}
@@ -8464,7 +8724,8 @@ fn process_event(
             PlayExtra6Serverbound::CustomPayload { .. }
             | PlayExtra6Serverbound::CustomClickAction { .. }
             | PlayExtra6Serverbound::DebugSubscriptionRequest { .. }
-            | PlayExtra6Serverbound::ChatSessionUpdate { .. } => {}
+            | PlayExtra6Serverbound::ChatSessionUpdate { .. }
+            | PlayExtra6Serverbound::TestInstanceBlockAction { .. } => {}
             PlayExtra6Serverbound::SetTestBlock { pos, mode, message } => {
                 let allowed = sim
                     .players

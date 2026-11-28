@@ -2733,6 +2733,124 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     assert!(got_remove_effect, "Expected RemoveMobEffect after drinking milk_bucket");
     assert!(got_milk_empty, "Expected slot 36 to become bucket after drinking milk_bucket");
 
+    // 21. Wave 4 Parity Integration: Axe Log Stripping, Hoe Tilling, Ore Mining XP, Bow Arrow Consumption
+    c1.write_raw_packet(&encode_sb_change_game_mode(1)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 100 50 -2 oak_log"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 101 49 -2 grass_block"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 101 50 -2 air"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 102 50 -2 diamond_ore"))
+        .await
+        .unwrap();
+
+    let diamond_axe = ItemStack::from_name("minecraft:diamond_axe", 1).unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &diamond_axe))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(100, 50, -2),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        190,
+    ))
+    .await
+    .unwrap();
+
+    let diamond_hoe = ItemStack::from_name("minecraft:diamond_hoe", 1).unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &diamond_hoe))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item_on(
+        InteractionHand::MainHand,
+        BlockHitResult {
+            pos: BlockPos::new(101, 49, -2),
+            direction: Direction::Up,
+            click_x: 0.5,
+            click_y: 1.0,
+            click_z: 0.5,
+            inside: false,
+            world_border_hit: false,
+        },
+        191,
+    ))
+    .await
+    .unwrap();
+
+    let bow = ItemStack::from_name("minecraft:bow", 1).unwrap();
+    let arrows = ItemStack::from_name("minecraft:arrow", 2).unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &bow))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(37, &arrows))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_change_game_mode(0)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_player_action(
+        PlayerActionType::StopDestroyBlock,
+        BlockPos::new(102, 50, -2),
+        Direction::Up,
+        192,
+    ))
+    .await
+    .unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item(InteractionHand::MainHand, 193, 0.0, 0.0))
+        .await
+        .unwrap();
+
+    let stripped_log_id = mc_data::default_state_id("minecraft:stripped_oak_log").unwrap().0 as i32;
+    let farmland_id = mc_data::default_state_id("minecraft:farmland").unwrap().0 as i32;
+    let arrow_item_id = mc_data::items::item_by_name("minecraft:arrow").unwrap().id as i32;
+    let mut got_stripped = false;
+    let mut got_farmland = false;
+    let mut got_ore_xp = false;
+    let mut got_arrow_consumed = false;
+    for _ in 0..800 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::BLOCK_UPDATE {
+            let pos = r.read_block_pos().unwrap();
+            let st = r.read_varint().unwrap();
+            if pos == BlockPos::new(100, 50, -2) && st == stripped_log_id {
+                got_stripped = true;
+            } else if pos == BlockPos::new(101, 49, -2) && st == farmland_id {
+                got_farmland = true;
+            }
+        } else if pid == packet_ids::play::clientbound::SET_EXPERIENCE {
+            got_ore_xp = true;
+        } else if pid == packet_ids::play::clientbound::CONTAINER_SET_SLOT {
+            let cid = r.read_i8().unwrap_or(0);
+            let _sid = r.read_varint().unwrap();
+            let slot = r.read_i16().unwrap();
+            let cnt = r.read_varint().unwrap_or(0);
+            if cid == 0 && slot == 37 && cnt == 1 && r.read_varint().unwrap_or(0) == arrow_item_id {
+                got_arrow_consumed = true;
+            }
+        }
+        if got_stripped && got_farmland && got_ore_xp && got_arrow_consumed {
+            break;
+        }
+    }
+    assert!(got_stripped, "Expected Axe right-click to strip oak_log -> stripped_oak_log");
+    assert!(got_farmland, "Expected Hoe right-click to till grass_block -> farmland");
+    assert!(got_ore_xp, "Expected SetExperience upon mining diamond_ore in Survival");
+    assert!(got_arrow_consumed, "Expected Bow use in Survival to consume 1 arrow from slot 37");
+
     let _ = shutdown_tx.send(());
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(e2e_world);
