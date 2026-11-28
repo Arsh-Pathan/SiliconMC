@@ -22,7 +22,7 @@ use crate::workstation_menus::{
     count_bookshelves_around, read_item_enchantments,
 };
 use crate::world_loader::{DimensionId, WorldStore};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use mc_data::block_behaviors::{
     KIND_ANVIL, KIND_BARREL, KIND_BEACON, KIND_BED, KIND_BLAST_FURNACE, KIND_BREWING_STAND,
     KIND_CHEST, KIND_CRAFTING_TABLE, KIND_DISPENSER, KIND_DROPPER, KIND_ENCHANTING_TABLE,
@@ -51,7 +51,8 @@ use mc_proto::{
     SoundSource, StatusServerbound, SwingAnimationType, TeamCollisionRule, TeamColor,
     TeamVisibility, animate_action, decode_play_extra2_serverbound,
     decode_play_extra3_serverbound, encode_config_custom_payload_brand, encode_config_finish,
-    encode_config_registry_data, encode_config_select_known_packs, encode_config_update_tags_raw,
+    encode_config_registry_data, encode_config_select_known_packs,
+    encode_config_update_enabled_features, encode_config_update_tags_raw,
     encode_login_compression, encode_login_disconnect, encode_login_finished, encode_login_hello,
     encode_play_add_entity, encode_play_animate, encode_play_block_changed_ack,
     encode_play_block_entity_data, encode_play_block_update, encode_play_boss_event_add,
@@ -191,6 +192,11 @@ struct PlayerEntity {
     recipe_book_settings: RecipeBookSettingsWire,
     center_chunk: ChunkPos,
     loaded_chunks: HashSet<ChunkPos>,
+    pending_chunks: HashSet<ChunkPos>,
+    desired_chunks_per_tick: f32,
+    batch_quota: f32,
+    unacknowledged_batches: u32,
+    max_unacknowledged_batches: u32,
     view_distance: i32,
     inventory: PlayerInventory,
     next_teleport_id: i32,
@@ -251,6 +257,11 @@ enum TickEvent {
     },
     Disconnect {
         handle: PlayerHandle,
+    },
+    ChunkReady {
+        dim: DimensionId,
+        pos: ChunkPos,
+        chunk: mc_world::Chunk,
     },
     ConsoleCommand {
         command: String,
@@ -322,6 +333,12 @@ impl MinecraftServer {
             datapacks.registries.len(),
             config.data_dir.display()
         );
+        if datapacks.registries.is_empty() {
+            warn!(
+                "No synchronized dynamic registries found under {} — clients will fail Configuration!",
+                config.data_dir.display()
+            );
+        }
         let keypair = ServerKeypair::generate()?;
         let world_store = WorldStore::open(
             &config.world_dir,
@@ -335,6 +352,8 @@ impl MinecraftServer {
             .and_then(|p| std::fs::read(p).ok());
         if let Some(ref bytes) = network_tags_payload {
             info!("Loaded vanilla network tags payload ({} bytes)", bytes.len());
+        } else {
+            warn!("vanilla_network_tags.bin not found — UpdateTags packet will be skipped");
         }
 
         let commands_packet = commands::build_commands_packet();
@@ -453,8 +472,9 @@ impl MinecraftServer {
         let tick_ctx = Arc::clone(&self.ctx);
         let (stop_tx, stop_rx) = oneshot::channel();
 
+        let tick_tx_for_loop = self.ctx.tick_tx.clone();
         let tick_handle = tokio::spawn(async move {
-            run_tick_loop(tick_ctx, world_store, tick_rx, Some(stop_tx)).await;
+            run_tick_loop(tick_ctx, world_store, tick_tx_for_loop, tick_rx, Some(stop_tx)).await;
         });
         let rcon_handle = self
             .rcon_server
@@ -481,7 +501,7 @@ impl MinecraftServer {
                         let ctx = Arc::clone(&self.ctx);
                         tokio::spawn(async move {
                             if let Err(e) = handle_connection(stream, peer, ctx).await {
-                                warn!("Connection {peer} closed: {e}");
+                                warn!("Connection {peer} closed: {e:#}");
                             }
                         });
                     }
@@ -529,6 +549,9 @@ impl MinecraftServer {
 
 struct SimState {
     world: WorldStore,
+    chunk_worker: crate::world_loader::ChunkWorkerContext,
+    in_flight_chunks: HashSet<(DimensionId, ChunkPos)>,
+    tick_tx: mpsc::UnboundedSender<TickEvent>,
     admin: AdminStore,
     scoreboard: ScoreboardStore,
     players: Arena<PlayerEntity>,
@@ -1842,11 +1865,7 @@ impl SimState {
                             tp_pos.z.floor() as i32,
                         );
                         let _ = p.tx.send(encode_play_level_event(2003, bp, 0, false));
-                        let newly_loaded = stream_chunks_for_player(
-                            p,
-                            &mut self.world,
-                            &mut self.overworld_tickets,
-                        );
+                        stream_chunks_for_player(p, &mut self.overworld_tickets);
                         sync_pkt = Some(encode_play_entity_position_sync(
                             p.entity_id,
                             p.pos,
@@ -1854,7 +1873,6 @@ impl SimState {
                             p.pitch,
                             true,
                         ));
-                        let _ = newly_loaded;
                     }
                     if let Some(sp) = sync_pkt {
                         for (ph, other) in self.players.iter() {
@@ -3678,7 +3696,7 @@ impl SimState {
                 &p.inventory.slots,
                 &p.inventory.carried,
             ));
-            let _ = stream_chunks_for_player(p, &mut self.world, &mut self.overworld_tickets);
+            stream_chunks_for_player(p, &mut self.overworld_tickets);
         }
     }
 
@@ -3784,6 +3802,7 @@ impl SimState {
             p.fall_distance = 0.0;
             p.center_chunk = center;
             p.loaded_chunks.clear();
+            p.pending_chunks.clear();
             p.open_menu = None;
 
             let respawn = PlayRespawnPacket {
@@ -3822,22 +3841,27 @@ impl SimState {
                 .tx
                 .send(encode_play_set_chunk_cache_center(center.x, center.z));
 
-            let r = p.view_distance.min(2);
+            let init_r = p.view_distance.min(2);
             let _ = p.tx.send(encode_play_chunk_batch_start());
             let mut sent = 0;
-            for dz in -r..=r {
-                for dx in -r..=r {
+            for dz in -p.view_distance..=p.view_distance {
+                for dx in -p.view_distance..=p.view_distance {
                     let cp = ChunkPos::new(center.x + dx, center.z + dz);
-                    let chunk = self.world.get_or_load_chunk_in(target, cp);
-                    let _ = p.tx.send(encode_play_level_chunk_with_light(chunk));
                     p.loaded_chunks.insert(cp);
                     if target == DimensionId::Overworld {
                         self.overworld_tickets.add_player_ticket(cp);
                     }
-                    sent += 1;
+                    if dx.abs().max(dz.abs()) <= init_r {
+                        let chunk = self.world.get_or_load_chunk_in(target, cp);
+                        let _ = p.tx.send(encode_play_level_chunk_with_light(chunk));
+                        sent += 1;
+                    } else {
+                        p.pending_chunks.insert(cp);
+                    }
                 }
             }
             let _ = p.tx.send(encode_play_chunk_batch_finished(sent));
+            p.unacknowledged_batches = p.unacknowledged_batches.saturating_add(1);
 
             let tp_id = p.next_teleport_id;
             p.next_teleport_id += 1;
@@ -4202,22 +4226,20 @@ fn abilities_packet_for_gamemode(gamemode: i32) -> Vec<u8> {
 
 fn stream_chunks_for_player(
     p: &mut PlayerEntity,
-    world: &mut WorldStore,
     overworld_tickets: &mut ChunkTicketManager,
-) -> Vec<ChunkPos> {
+) {
     let new_center = ChunkPos::new(
         (p.pos.x.floor() as i32) >> 4,
         (p.pos.z.floor() as i32) >> 4,
     );
     if new_center == p.center_chunk {
-        return Vec::new();
+        return;
     }
     p.center_chunk = new_center;
     let _ = p
         .tx
         .send(encode_play_set_chunk_cache_center(new_center.x, new_center.z));
     let r = p.view_distance;
-    let mut to_send = Vec::new();
     for dz in -r..=r {
         for dx in -r..=r {
             let cp = ChunkPos::new(new_center.x + dx, new_center.z + dz);
@@ -4225,22 +4247,12 @@ fn stream_chunks_for_player(
                 if p.dimension == DimensionId::Overworld {
                     overworld_tickets.add_player_ticket(cp);
                 }
-                to_send.push(cp);
+                p.pending_chunks.insert(cp);
             }
         }
     }
-    if !to_send.is_empty() {
-        let _ = p.tx.send(encode_play_chunk_batch_start());
-        for cp in &to_send {
-            let chunk = world.get_or_load_chunk_in(p.dimension, *cp);
-            let _ = p.tx.send(encode_play_level_chunk_with_light(chunk));
-        }
-        let _ = p
-            .tx
-            .send(encode_play_chunk_batch_finished(to_send.len() as i32));
-    }
 
-    // Evict chunks outside view_distance + 1 and send ClientboundForgetLevelChunkPacket
+    // Evict chunks outside view_distance + 1 and send ClientboundForgetLevelChunkPacket if already sent
     let keep_radius = r + 1;
     let to_unload: Vec<ChunkPos> = p
         .loaded_chunks
@@ -4252,22 +4264,115 @@ fn stream_chunks_for_player(
         .collect();
     for cp in to_unload {
         p.loaded_chunks.remove(&cp);
-        let _ = p.tx.send(encode_play_forget_level_chunk(cp.x, cp.z));
+        let was_unsent = p.pending_chunks.remove(&cp);
+        if !was_unsent {
+            let _ = p.tx.send(encode_play_forget_level_chunk(cp.x, cp.z));
+        }
         if p.dimension == DimensionId::Overworld {
             overworld_tickets.remove_player_ticket(cp);
         }
     }
+}
 
-    if p.dimension == DimensionId::Overworld {
-        to_send
-    } else {
-        Vec::new()
+impl SimState {
+    fn tick_chunk_streaming(&mut self) {
+        const MAX_IN_FLIGHT_CHUNKS: usize = 12;
+
+        // 1. Dispatch missing chunks closest-first to background blocking workers
+        if self.in_flight_chunks.len() < MAX_IN_FLIGHT_CHUNKS {
+            let mut missing: Vec<(i32, DimensionId, ChunkPos)> = Vec::new();
+            for (_, p) in self.players.iter() {
+                for &cp in &p.pending_chunks {
+                    if !self.world.has_chunk_in(p.dimension, cp)
+                        && !self.in_flight_chunks.contains(&(p.dimension, cp))
+                    {
+                        let dx = cp.x - p.center_chunk.x;
+                        let dz = cp.z - p.center_chunk.z;
+                        missing.push((dx * dx + dz * dz, p.dimension, cp));
+                    }
+                }
+            }
+            missing.sort_unstable_by_key(|(d, _, _)| *d);
+            for (_, dim, cp) in missing {
+                if self.in_flight_chunks.len() >= MAX_IN_FLIGHT_CHUNKS {
+                    break;
+                }
+                if self.in_flight_chunks.insert((dim, cp)) {
+                    let worker = self.chunk_worker.clone();
+                    let tx = self.tick_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(chunk) =
+                            tokio::task::spawn_blocking(move || worker.load_or_generate(dim, cp))
+                                .await
+                        {
+                            let _ = tx.send(TickEvent::ChunkReady { dim, pos: cp, chunk });
+                        }
+                    });
+                }
+            }
+        }
+
+        // 2. Stream already-ready chunks cleanly using Vanilla PlayerChunkSender batch flow control
+        let mut new_overworld_chunks: Vec<ChunkPos> = Vec::new();
+        {
+            let world = &self.world;
+            for (_, p) in self.players.iter_mut() {
+                if p.pending_chunks.is_empty()
+                    || p.unacknowledged_batches >= p.max_unacknowledged_batches
+                {
+                    continue;
+                }
+                let max_batch_cap = p.desired_chunks_per_tick.clamp(1.0, 16.0);
+                p.batch_quota = (p.batch_quota + p.desired_chunks_per_tick).min(max_batch_cap);
+                let max_send = (p.batch_quota.floor() as usize).max(1);
+
+                let center = p.center_chunk;
+                let mut ready: Vec<(i32, ChunkPos)> = p
+                    .pending_chunks
+                    .iter()
+                    .copied()
+                    .filter(|cp| world.has_chunk_in(p.dimension, *cp))
+                    .map(|cp| {
+                        let dx = cp.x - center.x;
+                        let dz = cp.z - center.z;
+                        (dx * dx + dz * dz, cp)
+                    })
+                    .collect();
+                if ready.is_empty() {
+                    continue;
+                }
+                ready.sort_unstable_by_key(|(d, _)| *d);
+                ready.truncate(max_send);
+
+                let _ = p.tx.send(encode_play_chunk_batch_start());
+                let mut sent = 0i32;
+                for (_, cp) in &ready {
+                    if let Some(chunk) = world.get_chunk_in(p.dimension, *cp) {
+                        let _ = p.tx.send(encode_play_level_chunk_with_light(chunk));
+                        p.pending_chunks.remove(cp);
+                        if p.dimension == DimensionId::Overworld {
+                            new_overworld_chunks.push(*cp);
+                        }
+                        sent += 1;
+                    }
+                }
+                let _ = p.tx.send(encode_play_chunk_batch_finished(sent));
+                if sent > 0 {
+                    p.unacknowledged_batches = p.unacknowledged_batches.saturating_add(1);
+                    p.batch_quota = (p.batch_quota - sent as f32).max(0.0);
+                }
+            }
+        }
+        if !new_overworld_chunks.is_empty() {
+            self.load_entities_for_chunks(&new_overworld_chunks);
+        }
     }
 }
 
 async fn run_tick_loop(
     ctx: Arc<SharedContext>,
     world: WorldStore,
+    tick_tx: mpsc::UnboundedSender<TickEvent>,
     mut rx: mpsc::UnboundedReceiver<TickEvent>,
     mut stop_signal: Option<oneshot::Sender<()>>,
 ) {
@@ -4278,8 +4383,12 @@ async fn run_tick_loop(
     let admin = AdminStore::load(&ctx.config.world_dir, ctx.config.white_list);
     let mut overworld_tickets = ChunkTicketManager::new();
     overworld_tickets.pin_chunk(world.spawn_pos.chunk_pos());
+    let chunk_worker = world.worker_context();
     let mut sim = SimState {
         world,
+        chunk_worker,
+        in_flight_chunks: HashSet::new(),
+        tick_tx,
         admin,
         scoreboard: ScoreboardStore::new(),
         players: Arena::new(),
@@ -4301,6 +4410,7 @@ async fn run_tick_loop(
         world_border_size: 59_999_968.0,
     };
     let mut ticker = tokio::time::interval(Duration::from_millis(50)); // 20 TPS
+    let mut last_keepalive = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
@@ -4326,7 +4436,8 @@ async fn run_tick_loop(
                     break;
                 }
 
-                // Run deterministic scheduled ticks + entity physics/AI/pickups
+                // Stream chunks asynchronously and run deterministic scheduled ticks + entity physics/AI
+                sim.tick_chunk_streaming();
                 sim.tick_scheduled_and_entities();
 
                 if sim.world.game_time % 20 == 0 && !sim.players.is_empty() {
@@ -4339,7 +4450,8 @@ async fn run_tick_loop(
                     }
                 }
 
-                if sim.world.game_time % 300 == 0 && !sim.players.is_empty() {
+                if last_keepalive.elapsed() >= Duration::from_secs(10) && !sim.players.is_empty() {
+                    last_keepalive = tokio::time::Instant::now();
                     let now_ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
@@ -4575,20 +4687,28 @@ fn process_event(
             ));
 
             let mut loaded_chunks = HashSet::new();
+            let mut pending_chunks = HashSet::new();
             let mut initial_overworld_chunks = Vec::new();
+            let init_r = radius.min(2);
             let _ = tx.send(encode_play_chunk_batch_start());
             let mut sent_chunks = 0;
             for dz in -radius..=radius {
                 for dx in -radius..=radius {
                     let cp = ChunkPos::new(center_chunk.x + dx, center_chunk.z + dz);
-                    let chunk = sim.world.get_or_load_chunk_in(dimension, cp);
-                    let _ = tx.send(encode_play_level_chunk_with_light(chunk));
                     loaded_chunks.insert(cp);
                     if dimension == DimensionId::Overworld {
                         sim.overworld_tickets.add_player_ticket(cp);
-                        initial_overworld_chunks.push(cp);
                     }
-                    sent_chunks += 1;
+                    if dx.abs().max(dz.abs()) <= init_r {
+                        let chunk = sim.world.get_or_load_chunk_in(dimension, cp);
+                        let _ = tx.send(encode_play_level_chunk_with_light(chunk));
+                        if dimension == DimensionId::Overworld {
+                            initial_overworld_chunks.push(cp);
+                        }
+                        sent_chunks += 1;
+                    } else {
+                        pending_chunks.insert(cp);
+                    }
                 }
             }
             let _ = tx.send(encode_play_chunk_batch_finished(sent_chunks));
@@ -4727,6 +4847,11 @@ fn process_event(
                 recipe_book_settings: RecipeBookSettingsWire::default(),
                 center_chunk,
                 loaded_chunks,
+                pending_chunks,
+                desired_chunks_per_tick: 9.0,
+                batch_quota: 9.0,
+                unacknowledged_batches: if sent_chunks > 0 { 1 } else { 0 },
+                max_unacknowledged_batches: 4,
                 view_distance: radius,
                 inventory,
                 next_teleport_id: 2,
@@ -4753,7 +4878,6 @@ fn process_event(
             let mut pending_bed_use: Option<BlockPos> = None;
             let mut pending_vehicle_spawn: Option<(mc_world::VehicleKind, &'static str, Vec3, f32)> =
                 None;
-            let mut newly_streamed_chunks: Vec<ChunkPos> = Vec::new();
             let mut pending_fall_damage: f32 = 0.0;
             let mut pending_open_menu: Option<BlockPos> = None;
             let mut pending_container_click: Option<(i32, i16, i8, ContainerClickType)> = None;
@@ -5516,15 +5640,24 @@ fn process_event(
                             let _ = p.tx.send(encode_play_block_changed_ack(sequence));
                         }
                     }
+                    PlayServerbound::ChunkBatchReceived {
+                        desired_chunks_per_tick,
+                    } => {
+                        p.unacknowledged_batches = p.unacknowledged_batches.saturating_sub(1);
+                        p.max_unacknowledged_batches = 10;
+                        p.desired_chunks_per_tick = if desired_chunks_per_tick.is_nan() {
+                            0.01
+                        } else {
+                            desired_chunks_per_tick.clamp(0.01, 64.0)
+                        };
+                        if p.unacknowledged_batches == 0 {
+                            p.batch_quota = p.batch_quota.max(1.0);
+                        }
+                    }
                     _ => {}
                 }
 
-                newly_streamed_chunks =
-                    stream_chunks_for_player(p, &mut sim.world, &mut sim.overworld_tickets);
-            }
-
-            if !newly_streamed_chunks.is_empty() {
-                sim.load_entities_for_chunks(&newly_streamed_chunks);
+                stream_chunks_for_player(p, &mut sim.overworld_tickets);
             }
 
             if let Some(pos) = pending_open_menu {
@@ -5932,11 +6065,7 @@ fn process_event(
                                     p.pitch,
                                     0,
                                 ));
-                                let _ = stream_chunks_for_player(
-                                    p,
-                                    &mut sim.world,
-                                    &mut sim.overworld_tickets,
-                                );
+                                stream_chunks_for_player(p, &mut sim.overworld_tickets);
                                 if th == handle {
                                     moved = Some((p.entity_id, p.pos, p.yaw, p.pitch, p.on_ground));
                                 }
@@ -6510,11 +6639,7 @@ fn process_event(
                             p.pos = new_pos;
                             p.yaw = yaw;
                             p.pitch = pitch;
-                            let _ = stream_chunks_for_player(
-                                p,
-                                &mut sim.world,
-                                &mut sim.overworld_tickets,
-                            );
+                            stream_chunks_for_player(p, &mut sim.overworld_tickets);
                         }
                         let vp =
                             encode_play_entity_position_sync(vid, new_pos, yaw, pitch, on_ground);
@@ -6813,6 +6938,11 @@ fn process_event(
                 info!("Player {} disconnected", removed.profile.name);
             }
         }
+
+        TickEvent::ChunkReady { dim, pos, chunk } => {
+            sim.in_flight_chunks.remove(&(dim, pos));
+            sim.world.insert_chunk_if_absent_in(dim, pos, chunk);
+        }
     }
     false
 }
@@ -6825,8 +6955,12 @@ async fn handle_connection(
     let mut conn = FramedConnection::new(stream);
 
     // 1. Handshake
-    let raw_hs = conn.read_raw_packet().await?;
-    let hs = HandshakeIntention::decode(&raw_hs)?;
+    let raw_hs = match conn.read_raw_packet().await {
+        Ok(b) => b,
+        Err(mc_proto::ProtoError::Eof) => return Ok(()),
+        Err(e) => return Err(e).context("reading handshake packet"),
+    };
+    let hs = HandshakeIntention::decode(&raw_hs).context("decoding handshake intention")?;
 
     match hs.intent {
         ClientIntent::Status => {
@@ -6846,11 +6980,11 @@ async fn handle_connection(
     }
 
     // 2. Login
-    let raw_hello = conn.read_raw_packet().await?;
+    let raw_hello = conn.read_raw_packet().await.context("login: reading Hello")?;
     let LoginServerbound::Hello {
         name,
         profile_id: _,
-    } = LoginServerbound::decode(&raw_hello)?
+    } = LoginServerbound::decode(&raw_hello).context("login: decoding Hello")?
     else {
         return Ok(());
     };
@@ -6866,11 +7000,11 @@ async fn handle_connection(
         ))
         .await?;
 
-        let raw_key = conn.read_raw_packet().await?;
+        let raw_key = conn.read_raw_packet().await.context("login: reading Key")?;
         let LoginServerbound::Key {
             encrypted_secret,
             encrypted_challenge,
-        } = LoginServerbound::decode(&raw_key)?
+        } = LoginServerbound::decode(&raw_key).context("login: decoding Key")?
         else {
             return Ok(());
         };
@@ -6920,16 +7054,22 @@ async fn handle_connection(
     conn.write_raw_packet(&encode_login_finished(&profile, session_id))
         .await?;
 
-    let raw_ack = conn.read_raw_packet().await?;
+    let raw_ack = conn
+        .read_raw_packet()
+        .await
+        .with_context(|| format!("login ({}): reading LoginAcknowledged", profile.name))?;
     if !matches!(
-        LoginServerbound::decode(&raw_ack)?,
+        LoginServerbound::decode(&raw_ack).context("login: decoding LoginAcknowledged")?,
         LoginServerbound::LoginAcknowledged
     ) {
         return Ok(());
     }
 
     // 3. Configuration Phase
+    info!("Login succeeded for {} ({peer}), starting Configuration", profile.name);
     conn.write_raw_packet(&encode_config_custom_payload_brand("SiliconMC-Rust"))
+        .await?;
+    conn.write_raw_packet(&encode_config_update_enabled_features(&["minecraft:vanilla"]))
         .await?;
     let vanilla_pack = KnownPack {
         namespace: "minecraft".into(),
@@ -6943,13 +7083,22 @@ async fn handle_connection(
     let mut client_has_vanilla_pack = false;
 
     loop {
-        let raw = conn.read_raw_packet().await?;
-        match ConfigServerbound::decode(&raw)? {
+        let raw = conn
+            .read_raw_packet()
+            .await
+            .with_context(|| format!("config ({}): awaiting SelectKnownPacks", profile.name))?;
+        match ConfigServerbound::decode(&raw).context("config: decoding packet before KnownPacks")? {
             ConfigServerbound::ClientInformation { view_distance, .. } => {
                 client_view_distance = view_distance as i32;
             }
             ConfigServerbound::SelectKnownPacks { packs } => {
                 client_has_vanilla_pack = packs.iter().any(|p| *p == vanilla_pack);
+                if !client_has_vanilla_pack {
+                    warn!(
+                        "Client {} did not match vanilla KnownPack {:?}; received {:?}",
+                        profile.name, vanilla_pack, packs
+                    );
+                }
                 break;
             }
             ConfigServerbound::KeepAlive { .. }
@@ -6985,8 +7134,11 @@ async fn handle_connection(
     conn.write_raw_packet(&encode_config_finish()).await?;
 
     loop {
-        let raw = conn.read_raw_packet().await?;
-        match ConfigServerbound::decode(&raw)? {
+        let raw = conn
+            .read_raw_packet()
+            .await
+            .with_context(|| format!("config ({}): awaiting FinishConfiguration", profile.name))?;
+        match ConfigServerbound::decode(&raw).context("config: decoding packet before FinishConfiguration")? {
             ConfigServerbound::FinishConfiguration => break,
             ConfigServerbound::ClientInformation { view_distance, .. } => {
                 client_view_distance = view_distance as i32;
@@ -7056,7 +7208,10 @@ async fn handle_connection(
                             Err(e) => warn!("Ignoring malformed play packet from {peer}: {e}"),
                         }
                     }
-                    Err(mc_proto::ProtoError::Eof) => break Ok(()),
+                    Err(mc_proto::ProtoError::Eof) => {
+                        info!("Play reader reached EOF for {peer}");
+                        break Ok(());
+                    }
                     Err(e) => break Err(e.into()),
                 }
             }

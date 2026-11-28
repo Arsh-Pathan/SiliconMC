@@ -78,6 +78,43 @@ impl DimensionId {
     }
 }
 
+/// Immutable snapshot of generators, datapacks, and region paths used by background chunk workers.
+#[derive(Clone)]
+pub struct ChunkWorkerContext {
+    world_dir: PathBuf,
+    region_dir: PathBuf,
+    datapacks: Arc<LoadedDatapacks>,
+    default_biome_id: u32,
+    generator: Option<Arc<OverworldGenerator>>,
+    nether_generator: Arc<NetherGenerator>,
+    end_generator: Arc<EndGenerator>,
+}
+
+impl ChunkWorkerContext {
+    pub fn load_or_generate(&self, dim: DimensionId, pos: ChunkPos) -> Chunk {
+        if let Some(loaded) = load_chunk_from_mca_in(
+            &self.world_dir,
+            &self.region_dir,
+            &self.datapacks,
+            dim,
+            pos,
+        ) {
+            return loaded;
+        }
+        match dim {
+            DimensionId::Overworld => {
+                if let Some(ref g) = self.generator {
+                    g.generate_chunk(pos, &self.datapacks)
+                } else {
+                    Chunk::new_flat_overworld(pos, self.default_biome_id)
+                }
+            }
+            DimensionId::Nether => self.nether_generator.generate_chunk(pos, &self.datapacks),
+            DimensionId::End => self.end_generator.generate_chunk(pos, &self.datapacks),
+        }
+    }
+}
+
 /// Mutable multi-dimension chunk store (Overworld, Nether, The End) backed by Minecraft 26.3
 /// Anvil `.mca` region files and live 26.3 terrain generators.
 pub struct WorldStore {
@@ -96,9 +133,9 @@ pub struct WorldStore {
     pub thunder_time: i32,
     pub difficulty: i32,
     pub gamerules: crate::gamerules::GameRuleStore,
-    generator: Option<OverworldGenerator>,
-    nether_generator: NetherGenerator,
-    end_generator: EndGenerator,
+    generator: Option<Arc<OverworldGenerator>>,
+    nether_generator: Arc<NetherGenerator>,
+    end_generator: Arc<EndGenerator>,
     chunks: HashMap<ChunkPos, Chunk>,
     nether_chunks: HashMap<ChunkPos, Chunk>,
     end_chunks: HashMap<ChunkPos, Chunk>,
@@ -162,7 +199,7 @@ impl WorldStore {
         let generator = if is_flat {
             None
         } else {
-            let g = OverworldGenerator::new(seed);
+            let g = Arc::new(OverworldGenerator::new(seed));
             if !loaded_level_dat {
                 let surf = g.sample_chunk_surface_level(0, 0, 0).round() as i32;
                 spawn_pos = BlockPos::new(0, surf.max(64) + 2, 0);
@@ -192,8 +229,8 @@ impl WorldStore {
             difficulty,
             gamerules,
             generator,
-            nether_generator: NetherGenerator::new(seed),
-            end_generator: EndGenerator::new(seed),
+            nether_generator: Arc::new(NetherGenerator::new(seed)),
+            end_generator: Arc::new(EndGenerator::new(seed)),
             chunks: HashMap::new(),
             nether_chunks: HashMap::new(),
             end_chunks: HashMap::new(),
@@ -367,6 +404,43 @@ impl WorldStore {
                 self.end_chunks.get(&pos).unwrap()
             }
         }
+    }
+
+    pub fn worker_context(&self) -> ChunkWorkerContext {
+        ChunkWorkerContext {
+            world_dir: self.world_dir.clone(),
+            region_dir: self.region_dir.clone(),
+            datapacks: Arc::clone(&self.datapacks),
+            default_biome_id: self.default_biome_id,
+            generator: self.generator.clone(),
+            nether_generator: Arc::clone(&self.nether_generator),
+            end_generator: Arc::clone(&self.end_generator),
+        }
+    }
+
+    pub fn has_chunk_in(&self, dim: DimensionId, pos: ChunkPos) -> bool {
+        match dim {
+            DimensionId::Overworld => self.chunks.contains_key(&pos),
+            DimensionId::Nether => self.nether_chunks.contains_key(&pos),
+            DimensionId::End => self.end_chunks.contains_key(&pos),
+        }
+    }
+
+    pub fn get_chunk_in(&self, dim: DimensionId, pos: ChunkPos) -> Option<&Chunk> {
+        match dim {
+            DimensionId::Overworld => self.chunks.get(&pos),
+            DimensionId::Nether => self.nether_chunks.get(&pos),
+            DimensionId::End => self.end_chunks.get(&pos),
+        }
+    }
+
+    pub fn insert_chunk_if_absent_in(&mut self, dim: DimensionId, pos: ChunkPos, chunk: Chunk) {
+        let map = match dim {
+            DimensionId::Overworld => &mut self.chunks,
+            DimensionId::Nether => &mut self.nether_chunks,
+            DimensionId::End => &mut self.end_chunks,
+        };
+        map.entry(pos).or_insert(chunk);
     }
 
     pub fn get_chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
@@ -877,32 +951,42 @@ impl WorldStore {
     }
 
     fn try_load_from_mca_in(&self, dim: DimensionId, pos: ChunkPos) -> Option<Chunk> {
-        let rdir = match dim {
-            DimensionId::Overworld => self.region_dir.clone(),
-            _ => self.world_dir.join(dim.region_subdir()),
-        };
-        let mca_path = rdir.join(format!("r.{}.{}.mca", pos.region_x(), pos.region_z()));
-        if !mca_path.is_file() {
-            return None;
-        }
-        let mut rf = RegionFile::open_readonly(&mca_path).ok()?;
-        let nbt = rf.read_chunk_nbt(pos).ok()??;
-        let (min_sec, sec_cnt) = match dim {
-            DimensionId::Overworld => (OVERWORLD_MIN_SECTION_Y, OVERWORLD_SECTION_COUNT),
-            DimensionId::Nether => (NETHER_MIN_SECTION_Y, NETHER_SECTION_COUNT),
-            DimensionId::End => (END_MIN_SECTION_Y, END_SECTION_COUNT),
-        };
-        match Chunk::from_nbt(&nbt, &self.datapacks, min_sec, sec_cnt) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                warn!(
-                    "Failed to parse chunk ({}, {}) from {}: {e}",
-                    pos.x,
-                    pos.z,
-                    mca_path.display()
-                );
-                None
-            }
+        load_chunk_from_mca_in(&self.world_dir, &self.region_dir, &self.datapacks, dim, pos)
+    }
+}
+
+fn load_chunk_from_mca_in(
+    world_dir: &Path,
+    region_dir: &Path,
+    datapacks: &LoadedDatapacks,
+    dim: DimensionId,
+    pos: ChunkPos,
+) -> Option<Chunk> {
+    let rdir = match dim {
+        DimensionId::Overworld => region_dir.to_path_buf(),
+        _ => world_dir.join(dim.region_subdir()),
+    };
+    let mca_path = rdir.join(format!("r.{}.{}.mca", pos.region_x(), pos.region_z()));
+    if !mca_path.is_file() {
+        return None;
+    }
+    let mut rf = RegionFile::open_readonly(&mca_path).ok()?;
+    let nbt = rf.read_chunk_nbt(pos).ok()??;
+    let (min_sec, sec_cnt) = match dim {
+        DimensionId::Overworld => (OVERWORLD_MIN_SECTION_Y, OVERWORLD_SECTION_COUNT),
+        DimensionId::Nether => (NETHER_MIN_SECTION_Y, NETHER_SECTION_COUNT),
+        DimensionId::End => (END_MIN_SECTION_Y, END_SECTION_COUNT),
+    };
+    match Chunk::from_nbt(&nbt, datapacks, min_sec, sec_cnt) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            warn!(
+                "Failed to parse chunk ({}, {}) from {}: {e}",
+                pos.x,
+                pos.z,
+                mca_path.display()
+            );
+            None
         }
     }
 }
@@ -962,5 +1046,44 @@ impl BlockWorld for DimBlockWorld<'_> {
                 .map(|be| be.comparator_signal())
                 .unwrap_or(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_oracle::{OracleClient, with_oracle};
+    use mc_proto::encode_play_level_chunk_with_light;
+    use std::time::Instant;
+
+    #[test]
+    fn generated_overworld_chunks_roundtrip_oracle_and_measure_timing() {
+        let root = OracleClient::repo_root();
+        let data_dir = root.join("src").join("main").join("resources").join("data");
+        let datapacks = Arc::new(LoadedDatapacks::load_from_data_dir(&data_dir).unwrap());
+        let ow_gen = OverworldGenerator::new(263_2026);
+
+        let t0 = Instant::now();
+        let mut total = 0;
+        let mut with_be = 0;
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                let cp = ChunkPos::new(cx, cz);
+                let chunk = ow_gen.generate_chunk(cp, &datapacks);
+                if !chunk.block_entities.is_empty() {
+                    with_be += 1;
+                }
+                let pkt = encode_play_level_chunk_with_light(&chunk);
+                let (pt, _, reenc) =
+                    with_oracle(|o| o.packet_roundtrip("play", "clientbound", &pkt)).unwrap();
+                assert_eq!(pt, "minecraft:level_chunk_with_light");
+                assert_eq!(reenc.len(), pkt.len(), "Length mismatch for generated chunk {cp:?}");
+                total += 1;
+            }
+        }
+        eprintln!(
+            "Generated & oracle-roundtripped {total} Overworld chunks ({with_be} with block entities) in {:?}",
+            t0.elapsed()
+        );
     }
 }

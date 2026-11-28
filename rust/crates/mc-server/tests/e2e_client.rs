@@ -138,12 +138,18 @@ async fn connect_and_join_play(
     // Ack login -> Configuration phase
     conn.write_raw_packet(&encode_serverbound_login_ack()).await.unwrap();
 
-    // Receive Brand + SelectKnownPacks
+    // Receive Brand + UpdateEnabledFeatures + SelectKnownPacks
     let brand = conn.read_raw_packet().await.unwrap();
     if verify_packets_with_oracle {
         let (pt, _, _) =
             with_oracle(|o| o.packet_roundtrip("configuration", "clientbound", &brand)).unwrap();
         assert_eq!(pt, "minecraft:custom_payload");
+    }
+    let feat = conn.read_raw_packet().await.unwrap();
+    if verify_packets_with_oracle {
+        let (pt, _, _) =
+            with_oracle(|o| o.packet_roundtrip("configuration", "clientbound", &feat)).unwrap();
+        assert_eq!(pt, "minecraft:update_enabled_features");
     }
     let known = conn.read_raw_packet().await.unwrap();
     if verify_packets_with_oracle {

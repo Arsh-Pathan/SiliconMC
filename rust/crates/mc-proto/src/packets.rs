@@ -539,6 +539,16 @@ pub fn encode_config_custom_payload_brand(brand: &str) -> Vec<u8> {
     w.into_bytes()
 }
 
+pub fn encode_config_update_enabled_features(features: &[&str]) -> Vec<u8> {
+    let mut w = PacketWriter::new();
+    w.write_varint(packet_ids::configuration::clientbound::UPDATE_ENABLED_FEATURES);
+    w.write_varint(features.len() as i32);
+    for f in features {
+        w.write_string(f);
+    }
+    w.into_bytes()
+}
+
 pub fn encode_config_select_known_packs(packs: &[KnownPack]) -> Vec<u8> {
     let mut w = PacketWriter::new();
     w.write_varint(packet_ids::configuration::clientbound::SELECT_KNOWN_PACKS);
@@ -1892,6 +1902,12 @@ mod tests {
         );
 
         // 4. Configuration
+        assert_oracle_roundtrip(
+            "configuration",
+            "clientbound",
+            "minecraft:update_enabled_features",
+            &encode_config_update_enabled_features(&["minecraft:vanilla"]),
+        );
         assert_oracle_roundtrip(
             "configuration",
             "clientbound",

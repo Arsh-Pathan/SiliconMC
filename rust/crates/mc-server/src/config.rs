@@ -60,30 +60,48 @@ impl Default for ServerConfig {
     }
 }
 
-fn find_default_tags_path() -> Option<PathBuf> {
-    for candidate in [
-        PathBuf::from("rust/fixtures/vanilla_network_tags.bin"),
-        PathBuf::from("fixtures/vanilla_network_tags.bin"),
-        PathBuf::from("../fixtures/vanilla_network_tags.bin"),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
+fn search_ancestors(rel_paths: &[&str], check_dir: bool) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+        }
+    }
+    for root in roots {
+        let mut cur = Some(root.as_path());
+        for _ in 0..6 {
+            let Some(base) = cur else { break };
+            for rel in rel_paths {
+                let candidate = base.join(rel);
+                if (check_dir && candidate.join("minecraft").is_dir())
+                    || (!check_dir && candidate.is_file())
+                {
+                    return Some(candidate);
+                }
+            }
+            cur = base.parent();
         }
     }
     None
 }
 
+fn find_default_tags_path() -> Option<PathBuf> {
+    search_ancestors(
+        &[
+            "rust/fixtures/vanilla_network_tags.bin",
+            "fixtures/vanilla_network_tags.bin",
+            "vanilla_network_tags.bin",
+        ],
+        false,
+    )
+}
+
 fn find_default_data_dir() -> PathBuf {
-    for candidate in [
-        PathBuf::from("src/main/resources/data"),
-        PathBuf::from("../src/main/resources/data"),
-        PathBuf::from("data"),
-    ] {
-        if candidate.join("minecraft").is_dir() {
-            return candidate;
-        }
-    }
-    PathBuf::from("src/main/resources/data")
+    search_ancestors(&["src/main/resources/data", "data"], true)
+        .unwrap_or_else(|| PathBuf::from("src/main/resources/data"))
 }
 
 impl ServerConfig {
