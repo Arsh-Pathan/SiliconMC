@@ -108,7 +108,7 @@ use mc_world::{
 };
 use mc_worldgen::{assemble_jigsaw_structure, place_assembled_jigsaw};
 use rand::RngCore;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -581,6 +581,14 @@ impl MinecraftServer {
     }
 }
 
+fn dim_index(dim: DimensionId) -> usize {
+    match dim {
+        DimensionId::Overworld => 0,
+        DimensionId::Nether => 1,
+        DimensionId::End => 2,
+    }
+}
+
 struct SimState {
     world: WorldStore,
     chunk_worker: crate::world_loader::ChunkWorkerContext,
@@ -590,11 +598,12 @@ struct SimState {
     scoreboard: ScoreboardStore,
     players: Arena<PlayerEntity>,
     entities: Arena<WorldEntity>,
+    entity_dims: HashMap<i32, DimensionId>,
     live_entities: LiveEntityManager,
     sleep_manager: SleepManager,
-    overworld_tickets: ChunkTicketManager,
-    loaded_entity_chunks: HashSet<ChunkPos>,
-    scheduler: TickScheduler,
+    dim_tickets: [ChunkTicketManager; 3],
+    loaded_entity_chunks: HashSet<(DimensionId, ChunkPos)>,
+    dim_schedulers: [TickScheduler; 3],
     next_entity_id: i32,
     overworld_dim_id: i32,
     nether_dim_id: i32,
@@ -621,28 +630,53 @@ impl SimState {
         self.save_all_entities();
     }
 
+    fn entity_dim(&self, entity_id: i32) -> DimensionId {
+        self.entity_dims
+            .get(&entity_id)
+            .copied()
+            .unwrap_or(DimensionId::Overworld)
+    }
+
+    fn tickets_mut(&mut self, dim: DimensionId) -> &mut ChunkTicketManager {
+        &mut self.dim_tickets[dim_index(dim)]
+    }
+
+    fn remove_world_entity(&mut self, handle: Handle<WorldEntity>) -> Option<i32> {
+        let removed = self.entities.remove(handle)?;
+        self.entity_dims.remove(&removed.entity_id);
+        self.live_entities.remove_entity(removed.entity_id);
+        Some(removed.entity_id)
+    }
+
     fn save_all_entities(&self) {
-        let store = self.world.entity_store(DimensionId::Overworld);
-        let mut by_chunk: std::collections::HashMap<ChunkPos, Vec<&WorldEntity>> =
-            std::collections::HashMap::new();
-        for (_, ent) in self.entities.iter() {
-            let cp = ChunkPos::new(
-                (ent.pos.x.floor() as i32) >> 4,
-                (ent.pos.z.floor() as i32) >> 4,
-            );
-            by_chunk.entry(cp).or_default().push(ent);
-        }
-        for (cp, list) in by_chunk {
-            if let Err(e) = store.save_chunk_entities(cp, &list) {
-                warn!("Failed saving entities for chunk ({}, {}): {e}", cp.x, cp.z);
+        for dim in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End] {
+            let store = self.world.entity_store(dim);
+            let mut by_chunk: HashMap<ChunkPos, Vec<&WorldEntity>> = HashMap::new();
+            for (_, ent) in self.entities.iter() {
+                if self.entity_dim(ent.entity_id) != dim {
+                    continue;
+                }
+                let cp = ChunkPos::new(
+                    (ent.pos.x.floor() as i32) >> 4,
+                    (ent.pos.z.floor() as i32) >> 4,
+                );
+                by_chunk.entry(cp).or_default().push(ent);
+            }
+            for (cp, list) in by_chunk {
+                if let Err(e) = store.save_chunk_entities(cp, &list) {
+                    warn!(
+                        "Failed saving entities for {:?} chunk ({}, {}): {e}",
+                        dim, cp.x, cp.z
+                    );
+                }
             }
         }
     }
 
-    fn load_entities_for_chunks(&mut self, chunks: &[ChunkPos]) {
-        let store = self.world.entity_store(DimensionId::Overworld);
+    fn load_entities_for_chunks_in(&mut self, dim: DimensionId, chunks: &[ChunkPos]) {
+        let store = self.world.entity_store(dim);
         for &cp in chunks {
-            if !self.loaded_entity_chunks.insert(cp) {
+            if !self.loaded_entity_chunks.insert((dim, cp)) {
                 continue;
             }
             let mut next_id = || {
@@ -653,10 +687,13 @@ impl SimState {
             match store.load_chunk_entities(cp, &mut next_id) {
                 Ok(loaded) => {
                     for ent in loaded {
-                        self.spawn_world_entity(ent);
+                        self.spawn_world_entity_in(dim, ent);
                     }
                 }
-                Err(e) => warn!("Failed loading entities for chunk ({}, {}): {e}", cp.x, cp.z),
+                Err(e) => warn!(
+                    "Failed loading entities for {:?} chunk ({}, {}): {e}",
+                    dim, cp.x, cp.z
+                ),
             }
         }
     }
@@ -1153,10 +1190,6 @@ impl SimState {
                 &p.inventory.carried,
             ));
         }
-    }
-
-    fn trigger_explosion(&mut self, center: Vec3, power: f32, fire: bool) {
-        self.trigger_explosion_in(DimensionId::Overworld, center, power, fire);
     }
 
     fn trigger_explosion_in(
@@ -1948,6 +1981,14 @@ impl SimState {
     }
 
     fn spawn_world_entity(&mut self, ent: WorldEntity) -> Handle<WorldEntity> {
+        self.spawn_world_entity_in(DimensionId::Overworld, ent)
+    }
+
+    fn spawn_world_entity_in(
+        &mut self,
+        dim: DimensionId,
+        ent: WorldEntity,
+    ) -> Handle<WorldEntity> {
         let add_pkt = encode_play_add_entity(
             ent.entity_id,
             ent.uuid,
@@ -1971,16 +2012,15 @@ impl SimState {
             EntityKind::FallingBlock { .. } | EntityKind::Projectile { .. } => None,
         };
         for (_, p) in self.players.iter() {
-            let _ = p.tx.send(add_pkt.clone());
-            if let Some(ref mp) = meta_pkt {
-                let _ = p.tx.send(mp.clone());
+            if p.dimension == dim {
+                let _ = p.tx.send(add_pkt.clone());
+                if let Some(ref mp) = meta_pkt {
+                    let _ = p.tx.send(mp.clone());
+                }
             }
         }
+        self.entity_dims.insert(ent.entity_id, dim);
         self.entities.insert(ent)
-    }
-
-    fn broadcast_block_changes(&mut self, changes: &[(BlockPos, BlockStateId)]) {
-        self.broadcast_block_changes_in(DimensionId::Overworld, changes);
     }
 
     fn broadcast_block_changes_in(
@@ -2222,51 +2262,67 @@ impl SimState {
     fn tick_scheduled_and_entities(&mut self) {
         let now = self.world.game_time as u64;
 
-        // 1. Deterministic scheduled block ticks (buttons, torches, repeaters, falling sand/gravel)
-        let due = self.scheduler.drain_due(now);
-        let mut all_block_changes = Vec::new();
-        let mut falling_spawns = Vec::new();
-        let mut dispenser_fires = Vec::new();
-        for tick in due {
-            if tick.kind == ScheduledTickKind::DispenserFire {
-                dispenser_fires.push(tick.pos);
+        // 1. Deterministic scheduled block ticks per dimension (buttons, torches, repeaters, fluids, dispensers, falling blocks)
+        for dim in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End] {
+            let idx = dim_index(dim);
+            let due = self.dim_schedulers[idx].drain_due(now);
+            if due.is_empty() {
                 continue;
             }
-            let (changes, falling) =
-                execute_scheduled_tick(&mut self.world, &mut self.scheduler, now, tick);
-            all_block_changes.extend(changes);
-            if let Some(fb) = falling {
-                falling_spawns.push(fb);
+            let mut all_block_changes = Vec::new();
+            let mut falling_spawns = Vec::new();
+            let mut dispenser_fires = Vec::new();
+            for tick in due {
+                if tick.kind == ScheduledTickKind::DispenserFire {
+                    dispenser_fires.push(tick.pos);
+                    continue;
+                }
+                let (changes, falling) = {
+                    let mut dw = self.world.as_dim_world(dim);
+                    execute_scheduled_tick(&mut dw, &mut self.dim_schedulers[idx], now, tick)
+                };
+                all_block_changes.extend(changes);
+                if let Some(fb) = falling {
+                    falling_spawns.push(fb);
+                }
             }
-        }
-        self.broadcast_block_changes(&all_block_changes);
-        for dpos in dispenser_fires {
-            self.execute_dispenser_fire(dpos, now);
-        }
-        for (pos, state) in falling_spawns {
-            let eid = self.alloc_entity_id();
-            let ent = WorldEntity::spawn_falling_block(eid, pos, state);
-            self.spawn_world_entity(ent);
+            self.broadcast_block_changes_in(dim, &all_block_changes);
+            for dpos in dispenser_fires {
+                self.execute_dispenser_fire_in(dim, dpos, now);
+            }
+            for (pos, state) in falling_spawns {
+                let eid = self.alloc_entity_id();
+                let ent = WorldEntity::spawn_falling_block(eid, pos, state);
+                self.spawn_world_entity_in(dim, ent);
+            }
         }
 
         // 2. Step physics & AI for all live world entities (Items, FallingBlocks, Mobs)
         let handles: Vec<Handle<WorldEntity>> = self.entities.iter().map(|(h, _)| h).collect();
-        let mut to_remove: Vec<(Handle<WorldEntity>, i32)> = Vec::new();
-        let mut landed_blocks: Vec<(BlockPos, BlockStateId)> = Vec::new();
-        let mut projectile_hits: Vec<(Vec3, String, i32, f32)> = Vec::new();
-        let mut moved_pkts: Vec<Vec<u8>> = Vec::new();
+        let mut to_remove: Vec<(Handle<WorldEntity>, DimensionId, i32)> = Vec::new();
+        let mut landed_blocks: Vec<(DimensionId, BlockPos, BlockStateId)> = Vec::new();
+        let mut projectile_hits: Vec<(DimensionId, Vec3, String, i32, f32)> = Vec::new();
+        let mut moved_pkts: Vec<(DimensionId, Vec<u8>)> = Vec::new();
 
         for h in handles {
+            let Some(eid) = self.entities.get(h).map(|e| e.entity_id) else {
+                continue;
+            };
+            let edim = self.entity_dim(eid);
             let Some(ent) = self.entities.get_mut(h) else {
                 continue;
             };
-            match ent.tick(&mut self.world, now) {
+            let outcome = {
+                let mut dw = self.world.as_dim_world(edim);
+                ent.tick(&mut dw, now)
+            };
+            match outcome {
                 EntityTickOutcome::Despawn => {
-                    to_remove.push((h, ent.entity_id));
+                    to_remove.push((h, edim, ent.entity_id));
                 }
                 EntityTickOutcome::LandedFallingBlock { pos, state } => {
-                    to_remove.push((h, ent.entity_id));
-                    landed_blocks.push((pos, state));
+                    to_remove.push((h, edim, ent.entity_id));
+                    landed_blocks.push((edim, pos, state));
                 }
                 EntityTickOutcome::ProjectileHit {
                     hit_pos,
@@ -2274,33 +2330,38 @@ impl SimState {
                     owner_eid,
                     damage,
                 } => {
-                    to_remove.push((h, ent.entity_id));
-                    projectile_hits.push((hit_pos, kind_name, owner_eid, damage));
+                    to_remove.push((h, edim, ent.entity_id));
+                    projectile_hits.push((edim, hit_pos, kind_name, owner_eid, damage));
                 }
                 EntityTickOutcome::Alive { moved } => {
                     if moved {
-                        moved_pkts.push(encode_play_entity_position_sync(
-                            ent.entity_id,
-                            ent.pos,
-                            ent.yaw,
-                            ent.pitch,
-                            ent.on_ground,
+                        moved_pkts.push((
+                            edim,
+                            encode_play_entity_position_sync(
+                                ent.entity_id,
+                                ent.pos,
+                                ent.yaw,
+                                ent.pitch,
+                                ent.on_ground,
+                            ),
                         ));
                     }
                 }
             }
         }
 
-        // Broadcast moved entities
+        // Broadcast moved entities scoped to matching dimension
         if !moved_pkts.is_empty() {
             for (_, p) in self.players.iter() {
-                for pkt in &moved_pkts {
-                    let _ = p.tx.send(pkt.clone());
+                for (edim, pkt) in &moved_pkts {
+                    if p.dimension == *edim {
+                        let _ = p.tx.send(pkt.clone());
+                    }
                 }
             }
         }
 
-        // 3. Automatic ItemEntity pickup by nearby players
+        // 3. Automatic ItemEntity pickup by nearby players in the same dimension
         let item_handles: Vec<Handle<WorldEntity>> = self
             .entities
             .iter()
@@ -2311,7 +2372,7 @@ impl SimState {
             .collect();
 
         for ih in item_handles {
-            if to_remove.iter().any(|(rh, _)| *rh == ih) {
+            if to_remove.iter().any(|(rh, _, _)| *rh == ih) {
                 continue;
             }
             let Some(ent) = self.entities.get(ih) else {
@@ -2319,14 +2380,18 @@ impl SimState {
             };
             let item_pos = ent.pos;
             let item_eid = ent.entity_id;
+            let edim = self.entity_dim(item_eid);
             let EntityKind::Item { ref stack, .. } = ent.kind else {
                 continue;
             };
             let stack_clone = stack.clone();
 
-            // Find closest player within 1.5 blocks
+            // Find closest player in same dimension within 1.5 blocks
             let mut picker: Option<PlayerHandle> = None;
             for (ph, p) in self.players.iter() {
+                if p.dimension != edim {
+                    continue;
+                }
                 let dx = p.pos.x - item_pos.x;
                 let dy = (p.pos.y + 0.5) - item_pos.y;
                 let dz = p.pos.z - item_pos.z;
@@ -2355,9 +2420,11 @@ impl SimState {
                         let take_pkt =
                             encode_play_take_item_entity(item_eid, p_eid, stack_clone.count as i32);
                         for (_, other) in self.players.iter() {
-                            let _ = other.tx.send(take_pkt.clone());
+                            if other.dimension == edim {
+                                let _ = other.tx.send(take_pkt.clone());
+                            }
                         }
-                        to_remove.push((ih, item_eid));
+                        to_remove.push((ih, edim, item_eid));
                         if !awarded.is_empty() {
                             self.announce_advancements(&pname, awarded);
                         }
@@ -2366,48 +2433,69 @@ impl SimState {
             }
         }
 
-        // Remove despawned / picked-up / landed entities
+        // Remove despawned / picked-up / landed entities per dimension
         if !to_remove.is_empty() {
-            let mut rm_ids = Vec::with_capacity(to_remove.len());
-            for (h, eid) in to_remove {
-                if self.entities.remove(h).is_some() {
-                    rm_ids.push(eid);
+            let mut rm_by_dim: [Vec<i32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for (h, edim, _) in to_remove {
+                if let Some(eid) = self.remove_world_entity(h) {
+                    rm_by_dim[dim_index(edim)].push(eid);
                 }
             }
-            if !rm_ids.is_empty() {
-                let rm_pkt = encode_play_remove_entities(&rm_ids);
-                for (_, p) in self.players.iter() {
-                    let _ = p.tx.send(rm_pkt.clone());
+            for dim in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End] {
+                let ids = &rm_by_dim[dim_index(dim)];
+                if !ids.is_empty() {
+                    let rm_pkt = encode_play_remove_entities(ids);
+                    for (_, p) in self.players.iter() {
+                        if p.dimension == dim {
+                            let _ = p.tx.send(rm_pkt.clone());
+                        }
+                    }
                 }
             }
         }
 
-        // Solidify landed FallingBlocks and propagate neighbor updates
+        // Solidify landed FallingBlocks and propagate neighbor updates in matching dimension
         if !landed_blocks.is_empty() {
-            let mut placed_changes = Vec::new();
-            let mut seeds = Vec::new();
-            for (pos, state) in landed_blocks {
-                if self.world.set_block_and_relight(pos, state).is_some() {
-                    placed_changes.push((pos, state));
-                    seeds.push(pos);
-                }
+            let mut by_dim: [Vec<(BlockPos, BlockStateId)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for (edim, pos, state) in landed_blocks {
+                by_dim[dim_index(edim)].push((pos, state));
             }
-            placed_changes.extend(propagate_neighbor_updates(
-                &mut self.world,
-                &mut self.scheduler,
-                now,
-                &seeds,
-            ));
-            self.broadcast_block_changes(&placed_changes);
+            for dim in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End] {
+                let list = std::mem::take(&mut by_dim[dim_index(dim)]);
+                if list.is_empty() {
+                    continue;
+                }
+                let mut placed_changes = Vec::new();
+                let mut seeds = Vec::new();
+                for (pos, state) in list {
+                    if self.world.set_block_and_relight_in(dim, pos, state).is_some() {
+                        placed_changes.push((pos, state));
+                        seeds.push(pos);
+                    }
+                }
+                {
+                    let mut dw = self.world.as_dim_world(dim);
+                    placed_changes.extend(propagate_neighbor_updates(
+                        &mut dw,
+                        &mut self.dim_schedulers[dim_index(dim)],
+                        now,
+                        &seeds,
+                    ));
+                }
+                self.broadcast_block_changes_in(dim, &placed_changes);
+            }
         }
 
         // Resolve projectile impacts (Ender Pearl teleport + Arrow/Snowball mob hits)
-        for (hit_pos, kind_name, owner_eid, damage) in projectile_hits {
+        for (edim, hit_pos, kind_name, owner_eid, damage) in projectile_hits {
             if kind_name == "minecraft:ender_pearl" {
-                let owner_h = self
-                    .players
-                    .iter()
-                    .find_map(|(ph, p)| if p.entity_id == owner_eid { Some(ph) } else { None });
+                let owner_h = self.players.iter().find_map(|(ph, p)| {
+                    if p.entity_id == owner_eid && p.dimension == edim {
+                        Some(ph)
+                    } else {
+                        None
+                    }
+                });
                 if let Some(oh) = owner_h {
                     let tp_pos = Vec3::new(hit_pos.x, hit_pos.y + 0.1, hit_pos.z);
                     let mut sync_pkt = None;
@@ -2430,7 +2518,7 @@ impl SimState {
                             tp_pos.z.floor() as i32,
                         );
                         let _ = p.tx.send(encode_play_level_event(2003, bp, 0, false));
-                        stream_chunks_for_player(p, &mut self.overworld_tickets);
+                        stream_chunks_for_player(p, &mut self.dim_tickets);
                         sync_pkt = Some(encode_play_entity_position_sync(
                             p.entity_id,
                             p.pos,
@@ -2441,7 +2529,7 @@ impl SimState {
                     }
                     if let Some(sp) = sync_pkt {
                         for (ph, other) in self.players.iter() {
-                            if ph != oh {
+                            if ph != oh && other.dimension == edim {
                                 let _ = other.tx.send(sp.clone());
                             }
                         }
@@ -2449,9 +2537,10 @@ impl SimState {
                     self.damage_player(oh, 5.0, "hit the ground too hard");
                 }
             } else if damage > 0.0 {
-                // Check mobs within 2.5 blocks of arrow impact
+                // Check mobs in same dimension within 2.5 blocks of arrow impact
                 let hit_mob = self.entities.iter().find_map(|(eh, e)| {
-                    if matches!(e.kind, EntityKind::Mob { .. }) {
+                    if self.entity_dim(e.entity_id) == edim && matches!(e.kind, EntityKind::Mob { .. })
+                    {
                         let d2 = (e.pos.x - hit_pos.x).powi(2)
                             + (e.pos.y + 0.9 - hit_pos.y).powi(2)
                             + (e.pos.z - hit_pos.z).powi(2);
@@ -2476,10 +2565,12 @@ impl SimState {
                         }
                     }
                     if let Some((eid, mtype)) = died_info {
-                        self.entities.remove(mh);
+                        self.remove_world_entity(mh);
                         let rm = encode_play_remove_entities(&[eid]);
                         for (_, p) in self.players.iter() {
-                            let _ = p.tx.send(rm.clone());
+                            if p.dimension == edim {
+                                let _ = p.tx.send(rm.clone());
+                            }
                         }
                         let killer_h = self
                             .players
@@ -2678,7 +2769,7 @@ impl SimState {
                             1.2,
                             6.0,
                         ) {
-                            self.spawn_world_entity(fb);
+                            self.spawn_world_entity_in(DimensionId::End, fb);
                         }
                     }
                     DragonAction::Defeated {
@@ -2720,39 +2811,43 @@ impl SimState {
             let mut birth_explosions = Vec::new();
             let mut skulls_to_shoot = Vec::new();
             let mut bar_updates = Vec::new();
-            let player_positions: Vec<Vec3> = self
-                .players
-                .iter()
-                .filter(|(_, p)| !p.dead && p.dimension == DimensionId::Overworld)
-                .map(|(_, p)| p.pos)
-                .collect();
             for w in &mut self.wither_bosses {
-                let nearest = player_positions.iter().copied().min_by(|a, b| {
-                    a.distance_to_sqr(w.pos).total_cmp(&b.distance_to_sqr(w.pos))
-                });
+                let wdim = self
+                    .entity_dims
+                    .get(&w.entity_id)
+                    .copied()
+                    .unwrap_or(DimensionId::Overworld);
+                let nearest = self
+                    .players
+                    .iter()
+                    .filter(|(_, p)| !p.dead && p.dimension == wdim)
+                    .map(|(_, p)| p.pos)
+                    .min_by(|a, b| a.distance_to_sqr(w.pos).total_cmp(&b.distance_to_sqr(w.pos)));
                 match w.tick(nearest, now) {
                     WitherAction::BirthExplosion { pos, power } => {
-                        birth_explosions.push((pos, power));
+                        birth_explosions.push((wdim, pos, power));
                     }
                     WitherAction::ShootSkull { origin, target, .. } => {
-                        skulls_to_shoot.push((w.entity_id, origin, target));
+                        skulls_to_shoot.push((wdim, w.entity_id, origin, target));
                     }
                     _ => {}
                 }
-                bar_updates.push((w.boss_uuid, w.boss_progress(), w.entity_id, w.pos));
+                bar_updates.push((wdim, w.boss_uuid, w.boss_progress(), w.entity_id, w.pos));
             }
-            for (uuid, prog, eid, pos) in bar_updates {
+            for (wdim, uuid, prog, eid, pos) in bar_updates {
                 let bpkt = encode_play_boss_event_update_progress(uuid, prog);
                 let spkt = encode_play_entity_position_sync(eid, pos, 0.0, 0.0, false);
                 for (_, p) in self.players.iter() {
-                    let _ = p.tx.send(bpkt.clone());
-                    let _ = p.tx.send(spkt.clone());
+                    if p.dimension == wdim {
+                        let _ = p.tx.send(bpkt.clone());
+                        let _ = p.tx.send(spkt.clone());
+                    }
                 }
             }
-            for (pos, power) in birth_explosions {
-                self.trigger_explosion(pos, power, false);
+            for (wdim, pos, power) in birth_explosions {
+                self.trigger_explosion_in(wdim, pos, power, false);
             }
-            for (weid, origin, target) in skulls_to_shoot {
+            for (wdim, weid, origin, target) in skulls_to_shoot {
                 let dx = target.x - origin.x;
                 let dy = target.y - origin.y;
                 let dz = target.z - origin.z;
@@ -2770,7 +2865,7 @@ impl SimState {
                     1.3,
                     8.0,
                 ) {
-                    self.spawn_world_entity(sk);
+                    self.spawn_world_entity_in(wdim, sk);
                 }
             }
         }
@@ -3094,6 +3189,7 @@ impl SimState {
             }
         }
         for (shooter_eid, origin, target) in ai_out.arrows_to_spawn {
+            let sdim = self.entity_dim(shooter_eid);
             let dx = target.x - origin.x;
             let dy = target.y - origin.y;
             let dz = target.z - origin.z;
@@ -3111,28 +3207,34 @@ impl SimState {
                 1.6,
                 4.0,
             ) {
-                self.spawn_world_entity(arrow);
+                self.spawn_world_entity_in(sdim, arrow);
             }
         }
         for (creeper_eid, pos, power) in ai_out.creeper_explosions {
+            let cdim = self.entity_dim(creeper_eid);
             let ch_opt = self
                 .entities
                 .iter()
                 .find_map(|(h, e)| if e.entity_id == creeper_eid { Some(h) } else { None });
             if let Some(ch) = ch_opt {
-                self.entities.remove(ch);
-                self.live_entities.remove_entity(creeper_eid);
+                self.remove_world_entity(ch);
                 let rm = encode_play_remove_entities(&[creeper_eid]);
                 for (_, p) in self.players.iter() {
-                    let _ = p.tx.send(rm.clone());
+                    if p.dimension == cdim {
+                        let _ = p.tx.send(rm.clone());
+                    }
                 }
             }
             let grief = self.world.gamerules.mob_griefing();
             if grief {
-                self.trigger_explosion(pos, power, false);
+                self.trigger_explosion_in(cdim, pos, power, false);
             }
         }
         for (mob_eid, dmg) in ai_out.sun_burn_mobs {
+            let mdim = self.entity_dim(mob_eid);
+            if mdim != DimensionId::Overworld {
+                continue;
+            }
             let mh_opt = self
                 .entities
                 .iter()
@@ -3146,11 +3248,12 @@ impl SimState {
                     }
                 }
                 if died {
-                    self.entities.remove(mh);
-                    self.live_entities.remove_entity(mob_eid);
+                    self.remove_world_entity(mh);
                     let rm = encode_play_remove_entities(&[mob_eid]);
                     for (_, p) in self.players.iter() {
-                        let _ = p.tx.send(rm.clone());
+                        if p.dimension == mdim {
+                            let _ = p.tx.send(rm.clone());
+                        }
                     }
                 }
             }
@@ -3163,9 +3266,12 @@ impl SimState {
             }
         }
         for (mob_eid, new_pos) in ai_out.teleported_mobs {
+            let mdim = self.entity_dim(mob_eid);
             let sp = encode_play_entity_position_sync(mob_eid, new_pos, 0.0, 0.0, true);
             for (_, p) in self.players.iter() {
-                let _ = p.tx.send(sp.clone());
+                if p.dimension == mdim {
+                    let _ = p.tx.send(sp.clone());
+                }
             }
         }
 
@@ -3202,15 +3308,21 @@ impl SimState {
             }
         }
 
-        // 7c. Chunk ticket expiration -> save entities to .mca & unload distant Overworld chunks
-        let expired_chunks = self.overworld_tickets.tick();
-        if !expired_chunks.is_empty() {
-            let ent_store = self.world.entity_store(DimensionId::Overworld);
+        // 7c. Chunk ticket expiration -> save entities to .mca & unload distant chunks across all dimensions
+        for dim in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End] {
+            let expired_chunks = self.dim_tickets[dim_index(dim)].tick();
+            if expired_chunks.is_empty() {
+                continue;
+            }
+            let ent_store = self.world.entity_store(dim);
             for cp in expired_chunks {
                 let in_chunk: Vec<(Handle<WorldEntity>, i32)> = self
                     .entities
                     .iter()
                     .filter_map(|(h, e)| {
+                        if self.entity_dim(e.entity_id) != dim {
+                            return None;
+                        }
                         let ecp = ChunkPos::new(
                             (e.pos.x.floor() as i32) >> 4,
                             (e.pos.z.floor() as i32) >> 4,
@@ -3224,25 +3336,29 @@ impl SimState {
                         .filter_map(|(h, _)| self.entities.get(*h))
                         .collect();
                     if let Err(e) = ent_store.save_chunk_entities(cp, &refs) {
-                        warn!("Failed saving entities during unload of ({}, {}): {e}", cp.x, cp.z);
+                        warn!(
+                            "Failed saving entities during unload of {:?} ({}, {}): {e}",
+                            dim, cp.x, cp.z
+                        );
                     }
                     let mut removed_ids = Vec::with_capacity(in_chunk.len());
-                    for (h, eid) in in_chunk {
-                        if self.entities.remove(h).is_some() {
-                            self.live_entities.remove_entity(eid);
+                    for (h, _) in in_chunk {
+                        if let Some(eid) = self.remove_world_entity(h) {
                             removed_ids.push(eid);
                         }
                     }
                     if !removed_ids.is_empty() {
                         let rm = encode_play_remove_entities(&removed_ids);
                         for (_, p) in self.players.iter() {
-                            let _ = p.tx.send(rm.clone());
+                            if p.dimension == dim {
+                                let _ = p.tx.send(rm.clone());
+                            }
                         }
                     }
                 }
-                self.loaded_entity_chunks.remove(&cp);
-                if let Err(e) = self.world.unload_chunk(DimensionId::Overworld, cp) {
-                    warn!("Failed unloading chunk ({}, {}): {e}", cp.x, cp.z);
+                self.loaded_entity_chunks.remove(&(dim, cp));
+                if let Err(e) = self.world.unload_chunk(dim, cp) {
+                    warn!("Failed unloading {:?} chunk ({}, {}): {e}", dim, cp.x, cp.z);
                 }
             }
         }
@@ -3360,10 +3476,6 @@ impl SimState {
         // Append player main inventory (9..36) + hotbar (36..45)
         out.extend_from_slice(&p.inventory.slots[9..45]);
         Some(out)
-    }
-
-    fn sync_open_block_container(&mut self, pos: BlockPos) {
-        self.sync_open_block_container_in(DimensionId::Overworld, pos);
     }
 
     fn sync_open_block_container_in(&mut self, dim: DimensionId, pos: BlockPos) {
@@ -3793,7 +3905,10 @@ impl SimState {
                         }
                         for (pos, vel, stack) in extra_drops {
                             let eid = self.alloc_entity_id();
-                            self.spawn_world_entity(WorldEntity::spawn_item(eid, pos, vel, stack, 40));
+                            self.spawn_world_entity_in(
+                                pdim,
+                                WorldEntity::spawn_item(eid, pos, vel, stack, 40),
+                            );
                         }
                         return;
                     }
@@ -3939,8 +4054,13 @@ impl SimState {
         }
 
         if let Some((pos, vel, stack)) = dropped_item {
+            let pdim = self
+                .players
+                .get(handle)
+                .map(|p| p.dimension)
+                .unwrap_or(DimensionId::Overworld);
             let eid = self.alloc_entity_id();
-            self.spawn_world_entity(WorldEntity::spawn_item(eid, pos, vel, stack, 40));
+            self.spawn_world_entity_in(pdim, WorldEntity::spawn_item(eid, pos, vel, stack, 40));
         }
     }
 
@@ -4023,14 +4143,14 @@ impl SimState {
         }
     }
 
-    fn execute_dispenser_fire(&mut self, pos: BlockPos, now: u64) {
-        let st = self.world.get_block(pos);
+    fn execute_dispenser_fire_in(&mut self, dim: DimensionId, pos: BlockPos, now: u64) {
+        let st = self.world.get_block_in(dim, pos);
         let Some(facing) = dispenser_facing(st) else {
             return;
         };
         let (dx, dy, dz) = facing_offset(facing);
         let front_pos = pos.offset(dx, dy, dz);
-        let front_state = self.world.get_block(front_pos);
+        let front_state = self.world.get_block_in(dim, front_pos);
         let front_has_container = is_container_block(front_state);
 
         let seed = now
@@ -4040,7 +4160,7 @@ impl SimState {
             .wrapping_add((pos.z as u64).wrapping_mul(997));
 
         let action = {
-            let Some(be) = self.world.ensure_block_entity(pos) else {
+            let Some(be) = self.world.ensure_block_entity_in(dim, pos) else {
                 return;
             };
             let BlockEntityKind::Dispenser {
@@ -4067,22 +4187,24 @@ impl SimState {
                 sound_event = 1001; // DISPENSER_FAIL
                 let lp = encode_play_level_event(sound_event, pos, 0, false);
                 for (_, p) in self.players.iter() {
-                    let _ = p.tx.send(lp.clone());
+                    if p.dimension == dim {
+                        let _ = p.tx.send(lp.clone());
+                    }
                 }
                 return;
             }
             DispenserAction::DropItem { pos: dpos, vel, stack } => {
                 let eid = self.alloc_entity_id();
-                self.spawn_world_entity(WorldEntity::spawn_item(eid, dpos, vel, stack, 10));
+                self.spawn_world_entity_in(dim, WorldEntity::spawn_item(eid, dpos, vel, stack, 10));
             }
             DispenserAction::TransferToContainer { target_pos, stack } => {
                 let inserted = self
                     .world
-                    .ensure_block_entity(target_pos)
+                    .ensure_block_entity_in(dim, target_pos)
                     .map(|dst| dst.try_insert_one(&stack, dy == -1))
                     .unwrap_or(false);
                 if inserted {
-                    self.sync_open_block_container(target_pos);
+                    self.sync_open_block_container_in(dim, target_pos);
                 } else {
                     let eid = self.alloc_entity_id();
                     let dpos = Vec3::new(
@@ -4090,13 +4212,16 @@ impl SimState {
                         front_pos.y as f64 + 0.5,
                         front_pos.z as f64 + 0.5,
                     );
-                    self.spawn_world_entity(WorldEntity::spawn_item(
-                        eid,
-                        dpos,
-                        Vec3::new(dx as f64 * 0.2, 0.15, dz as f64 * 0.2),
-                        stack,
-                        10,
-                    ));
+                    self.spawn_world_entity_in(
+                        dim,
+                        WorldEntity::spawn_item(
+                            eid,
+                            dpos,
+                            Vec3::new(dx as f64 * 0.2, 0.15, dz as f64 * 0.2),
+                            stack,
+                            10,
+                        ),
+                    );
                 }
             }
             DispenserAction::SpawnProjectile {
@@ -4111,55 +4236,64 @@ impl SimState {
                     WorldEntity::spawn_projectile(eid, kind_name, 0, spos, 0.0, 0.0, 0.0, damage)
                 {
                     proj.vel = vel;
-                    self.spawn_world_entity(proj);
+                    self.spawn_world_entity_in(dim, proj);
                 }
             }
             DispenserAction::IgniteTnt { pos: tpos } => {
-                let _ = self.world.set_block_and_relight(tpos, BlockStateId::AIR);
-                self.broadcast_block_changes(&[(tpos, BlockStateId::AIR)]);
-                self.trigger_explosion(
+                let _ = self.world.set_block_and_relight_in(dim, tpos, BlockStateId::AIR);
+                self.broadcast_block_changes_in(dim, &[(tpos, BlockStateId::AIR)]);
+                self.trigger_explosion_in(
+                    dim,
                     Vec3::new(tpos.x as f64 + 0.5, tpos.y as f64 + 0.5, tpos.z as f64 + 0.5),
                     4.0,
                     false,
                 );
             }
             DispenserAction::PlaceBlock { pos: bpos, state } => {
-                if self.world.set_block_and_relight(bpos, state).is_some() {
+                if self.world.set_block_and_relight_in(dim, bpos, state).is_some() {
                     let mut ch = vec![(bpos, state)];
-                    ch.extend(propagate_neighbor_updates(
-                        &mut self.world,
-                        &mut self.scheduler,
-                        now,
-                        &[bpos],
-                    ));
-                    self.broadcast_block_changes(&ch);
+                    {
+                        let mut dw = self.world.as_dim_world(dim);
+                        ch.extend(propagate_neighbor_updates(
+                            &mut dw,
+                            &mut self.dim_schedulers[dim_index(dim)],
+                            now,
+                            &[bpos],
+                        ));
+                    }
+                    self.broadcast_block_changes_in(dim, &ch);
                 }
             }
             DispenserAction::PickupFluid { pos: bpos } => {
-                if self.world.set_block_and_relight(bpos, BlockStateId::AIR).is_some() {
+                if self.world.set_block_and_relight_in(dim, bpos, BlockStateId::AIR).is_some() {
                     let mut ch = vec![(bpos, BlockStateId::AIR)];
-                    ch.extend(propagate_neighbor_updates(
-                        &mut self.world,
-                        &mut self.scheduler,
-                        now,
-                        &[bpos],
-                    ));
-                    self.broadcast_block_changes(&ch);
+                    {
+                        let mut dw = self.world.as_dim_world(dim);
+                        ch.extend(propagate_neighbor_updates(
+                            &mut dw,
+                            &mut self.dim_schedulers[dim_index(dim)],
+                            now,
+                            &[bpos],
+                        ));
+                    }
+                    self.broadcast_block_changes_in(dim, &ch);
                 }
             }
             DispenserAction::SpawnMobEgg { entity_type, pos: spos } => {
                 let eid = self.alloc_entity_id();
                 if let Some(mob) = WorldEntity::spawn_mob(eid, &entity_type, spos) {
-                    self.spawn_world_entity(mob);
+                    self.spawn_world_entity_in(dim, mob);
                 }
             }
         }
 
         let lp = encode_play_level_event(sound_event, pos, 0, false);
         for (_, p) in self.players.iter() {
-            let _ = p.tx.send(lp.clone());
+            if p.dimension == dim {
+                let _ = p.tx.send(lp.clone());
+            }
         }
-        self.sync_open_block_container(pos);
+        self.sync_open_block_container_in(dim, pos);
     }
 
     fn handle_bed_interact(&mut self, handle: PlayerHandle, bed_pos: BlockPos) {
@@ -4624,15 +4758,23 @@ impl SimState {
                     }
                 }
             }
+            let pdim = self
+                .players
+                .get(handle)
+                .map(|p| p.dimension)
+                .unwrap_or(DimensionId::Overworld);
             for stack in drops {
                 let ieid = self.alloc_entity_id();
-                self.spawn_world_entity(WorldEntity::spawn_item(
-                    ieid,
-                    Vec3::new(pos.x, pos.y + 0.5, pos.z),
-                    Vec3::new(0.0, 0.2, 0.0),
-                    stack,
-                    10,
-                ));
+                self.spawn_world_entity_in(
+                    pdim,
+                    WorldEntity::spawn_item(
+                        ieid,
+                        Vec3::new(pos.x, pos.y + 0.5, pos.z),
+                        Vec3::new(0.0, 0.2, 0.0),
+                        stack,
+                        10,
+                    ),
+                );
             }
             if immediate_respawn {
                 self.handle_respawn(handle);
@@ -4655,6 +4797,15 @@ impl SimState {
         let dim_type = self.overworld_dim_id;
 
         if let Some(p) = self.players.get_mut(handle) {
+            if p.dimension != DimensionId::Overworld {
+                let old_dim = p.dimension;
+                for &old_cp in &p.loaded_chunks {
+                    self.dim_tickets[dim_index(old_dim)].remove_player_ticket(old_cp);
+                }
+                p.dimension = DimensionId::Overworld;
+                p.loaded_chunks.clear();
+                p.pending_chunks.clear();
+            }
             p.health = 20.0;
             p.food = 20;
             p.saturation = 5.0;
@@ -4701,7 +4852,7 @@ impl SimState {
                 &p.inventory.slots,
                 &p.inventory.carried,
             ));
-            stream_chunks_for_player(p, &mut self.overworld_tickets);
+            stream_chunks_for_player(p, &mut self.dim_tickets);
         }
     }
 
@@ -4793,11 +4944,11 @@ impl SimState {
             .map(|f| (self.dragon_boss_uuid, f.boss_progress()));
         let dragon_uuid = self.dragon_boss_uuid;
 
+        let mut init_target_chunks: Vec<ChunkPos> = Vec::new();
+        let mut switched_tx: Option<mpsc::UnboundedSender<Vec<u8>>> = None;
         if let Some(p) = self.players.get_mut(handle) {
-            if p.dimension == DimensionId::Overworld {
-                for &old_cp in &p.loaded_chunks {
-                    self.overworld_tickets.remove_player_ticket(old_cp);
-                }
+            for &old_cp in &p.loaded_chunks {
+                self.dim_tickets[dim_index(old_dim)].remove_player_ticket(old_cp);
             }
             if old_dim == DimensionId::End && target != DimensionId::End {
                 let _ = p.tx.send(encode_play_boss_event_remove(dragon_uuid));
@@ -4853,12 +5004,11 @@ impl SimState {
                 for dx in -p.view_distance..=p.view_distance {
                     let cp = ChunkPos::new(center.x + dx, center.z + dz);
                     p.loaded_chunks.insert(cp);
-                    if target == DimensionId::Overworld {
-                        self.overworld_tickets.add_player_ticket(cp);
-                    }
+                    self.dim_tickets[dim_index(target)].add_player_ticket(cp);
                     if dx.abs().max(dz.abs()) <= init_r {
                         let chunk = self.world.get_or_load_chunk_in(target, cp);
                         let _ = p.tx.send(encode_play_level_chunk_with_light(chunk));
+                        init_target_chunks.push(cp);
                         sent += 1;
                     } else {
                         p.pending_chunks.insert(cp);
@@ -4880,12 +5030,40 @@ impl SimState {
             ));
             let pname = p.profile.name.clone();
             let p_tx = p.tx.clone();
+            switched_tx = Some(p_tx.clone());
             let awarded = p.advancements.check_dimension_entered(target.name());
             if !awarded.is_empty() {
                 self.announce_advancements(&pname, awarded);
             }
             if target == DimensionId::End {
                 self.send_end_boss_entities(&p_tx);
+            }
+        }
+        if !init_target_chunks.is_empty() {
+            self.load_entities_for_chunks_in(target, &init_target_chunks);
+        }
+        if let Some(p_tx) = switched_tx {
+            for (_, ent) in self.entities.iter() {
+                if self.entity_dim(ent.entity_id) != target {
+                    continue;
+                }
+                let _ = p_tx.send(encode_play_add_entity(
+                    ent.entity_id,
+                    ent.uuid,
+                    ent.entity_type_id,
+                    ent.pos,
+                    ent.vel,
+                    ent.pitch,
+                    ent.yaw,
+                    ent.yaw,
+                    ent.add_entity_data_field(),
+                ));
+                if let EntityKind::Item { ref stack, .. } = ent.kind {
+                    let _ = p_tx.send(encode_play_set_entity_data(
+                        ent.entity_id,
+                        &[EntityDataValue::ItemStack(8, stack.clone())],
+                    ));
+                }
             }
         }
     }
@@ -5431,16 +5609,17 @@ fn abilities_packet_for_gamemode(gamemode: i32) -> Vec<u8> {
 
 fn stream_chunks_for_player(
     p: &mut PlayerEntity,
-    overworld_tickets: &mut ChunkTicketManager,
+    dim_tickets: &mut [ChunkTicketManager; 3],
 ) {
-    stream_chunks_for_player_ex(p, overworld_tickets, false);
+    stream_chunks_for_player_ex(p, dim_tickets, false);
 }
 
 fn stream_chunks_for_player_ex(
     p: &mut PlayerEntity,
-    overworld_tickets: &mut ChunkTicketManager,
+    dim_tickets: &mut [ChunkTicketManager; 3],
     force: bool,
 ) {
+    let tickets = &mut dim_tickets[dim_index(p.dimension)];
     let new_center = ChunkPos::new(
         (p.pos.x.floor() as i32) >> 4,
         (p.pos.z.floor() as i32) >> 4,
@@ -5460,9 +5639,7 @@ fn stream_chunks_for_player_ex(
         for dx in -r..=r {
             let cp = ChunkPos::new(new_center.x + dx, new_center.z + dz);
             if p.loaded_chunks.insert(cp) {
-                if p.dimension == DimensionId::Overworld {
-                    overworld_tickets.add_player_ticket(cp);
-                }
+                tickets.add_player_ticket(cp);
                 p.pending_chunks.insert(cp);
             }
         }
@@ -5484,9 +5661,7 @@ fn stream_chunks_for_player_ex(
         if !was_unsent {
             let _ = p.tx.send(encode_play_forget_level_chunk(cp.x, cp.z));
         }
-        if p.dimension == DimensionId::Overworld {
-            overworld_tickets.remove_player_ticket(cp);
-        }
+        tickets.remove_player_ticket(cp);
     }
 }
 
@@ -5529,7 +5704,7 @@ impl SimState {
         }
 
         // 2. Stream already-ready chunks cleanly using Vanilla PlayerChunkSender batch flow control
-        let mut new_overworld_chunks: Vec<ChunkPos> = Vec::new();
+        let mut new_entity_chunks: Vec<(DimensionId, ChunkPos)> = Vec::new();
         {
             let world = &self.world;
             for (_, p) in self.players.iter_mut() {
@@ -5566,9 +5741,7 @@ impl SimState {
                     if let Some(chunk) = world.get_chunk_in(p.dimension, *cp) {
                         let _ = p.tx.send(encode_play_level_chunk_with_light(chunk));
                         p.pending_chunks.remove(cp);
-                        if p.dimension == DimensionId::Overworld {
-                            new_overworld_chunks.push(*cp);
-                        }
+                        new_entity_chunks.push((p.dimension, *cp));
                         sent += 1;
                     }
                 }
@@ -5579,8 +5752,8 @@ impl SimState {
                 }
             }
         }
-        if !new_overworld_chunks.is_empty() {
-            self.load_entities_for_chunks(&new_overworld_chunks);
+        for (dim, cp) in new_entity_chunks {
+            self.load_entities_for_chunks_in(dim, &[cp]);
         }
     }
 }
@@ -5599,6 +5772,11 @@ async fn run_tick_loop(
     let admin = AdminStore::load(&ctx.config.world_dir, ctx.config.white_list);
     let mut overworld_tickets = ChunkTicketManager::new();
     overworld_tickets.pin_chunk(world.spawn_pos.chunk_pos());
+    let dim_tickets = [
+        overworld_tickets,
+        ChunkTicketManager::new(),
+        ChunkTicketManager::new(),
+    ];
     let chunk_worker = world.worker_context();
     let mut sim = SimState {
         world,
@@ -5609,11 +5787,16 @@ async fn run_tick_loop(
         scoreboard: ScoreboardStore::new(),
         players: Arena::new(),
         entities: Arena::new(),
+        entity_dims: HashMap::new(),
         live_entities: LiveEntityManager::new(),
         sleep_manager: SleepManager::new(),
-        overworld_tickets,
+        dim_tickets,
         loaded_entity_chunks: HashSet::new(),
-        scheduler: TickScheduler::new(),
+        dim_schedulers: [
+            TickScheduler::new(),
+            TickScheduler::new(),
+            TickScheduler::new(),
+        ],
         next_entity_id: 1,
         overworld_dim_id,
         nether_dim_id,
@@ -5914,7 +6097,7 @@ fn process_event(
 
             let mut loaded_chunks = HashSet::new();
             let mut pending_chunks = HashSet::new();
-            let mut initial_overworld_chunks = Vec::new();
+            let mut initial_chunks = Vec::new();
             let init_r = radius.min(2);
             let _ = tx.send(encode_play_chunk_batch_start());
             let mut sent_chunks = 0;
@@ -5922,15 +6105,11 @@ fn process_event(
                 for dx in -radius..=radius {
                     let cp = ChunkPos::new(center_chunk.x + dx, center_chunk.z + dz);
                     loaded_chunks.insert(cp);
-                    if dimension == DimensionId::Overworld {
-                        sim.overworld_tickets.add_player_ticket(cp);
-                    }
+                    sim.tickets_mut(dimension).add_player_ticket(cp);
                     if dx.abs().max(dz.abs()) <= init_r {
                         let chunk = sim.world.get_or_load_chunk_in(dimension, cp);
                         let _ = tx.send(encode_play_level_chunk_with_light(chunk));
-                        if dimension == DimensionId::Overworld {
-                            initial_overworld_chunks.push(cp);
-                        }
+                        initial_chunks.push(cp);
                         sent_chunks += 1;
                     } else {
                         pending_chunks.insert(cp);
@@ -5938,8 +6117,8 @@ fn process_event(
                 }
             }
             let _ = tx.send(encode_play_chunk_batch_finished(sent_chunks));
-            if !initial_overworld_chunks.is_empty() {
-                sim.load_entities_for_chunks(&initial_overworld_chunks);
+            if !initial_chunks.is_empty() {
+                sim.load_entities_for_chunks_in(dimension, &initial_chunks);
             }
 
             let _ = tx.send(encode_play_player_position(
@@ -6019,8 +6198,11 @@ fn process_event(
                 }
             }
 
-            // Spawn existing world entities (items, mobs, falling blocks) for the joining player
+            // Spawn existing world entities in joining player's dimension
             for (_, ent) in sim.entities.iter() {
+                if sim.entity_dim(ent.entity_id) != dimension {
+                    continue;
+                }
                 let _ = tx.send(encode_play_add_entity(
                     ent.entity_id,
                     ent.uuid,
@@ -6170,7 +6352,7 @@ fn process_event(
                         let feet = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
                         block_changes.extend(trigger_pressure_plate(
                             &mut sim.world.as_dim_world(pdim),
-                            &mut sim.scheduler,
+                            &mut sim.dim_schedulers[dim_index(pdim)],
                             now,
                             feet,
                         ));
@@ -6196,7 +6378,7 @@ fn process_event(
                         let feet = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
                         block_changes.extend(trigger_pressure_plate(
                             &mut sim.world.as_dim_world(pdim),
-                            &mut sim.scheduler,
+                            &mut sim.dim_schedulers[dim_index(pdim)],
                             now,
                             feet,
                         ));
@@ -6291,7 +6473,7 @@ fn process_event(
                                         block_changes.push((pos, BlockStateId::AIR));
                                         block_changes.extend(propagate_neighbor_updates(
                                             &mut sim.world.as_dim_world(pdim),
-                                            &mut sim.scheduler,
+                                            &mut sim.dim_schedulers[dim_index(pdim)],
                                             now,
                                             &[pos],
                                         ));
@@ -6319,7 +6501,7 @@ fn process_event(
                                         block_changes.push((pos, BlockStateId::AIR));
                                         block_changes.extend(propagate_neighbor_updates(
                                             &mut sim.world.as_dim_world(pdim),
-                                            &mut sim.scheduler,
+                                            &mut sim.dim_schedulers[dim_index(pdim)],
                                             now,
                                             &[pos],
                                         ));
@@ -6687,9 +6869,12 @@ fn process_event(
                                     ));
                                 }
                             }
-                        } else if let Some(interacted) =
-                            interact_block(&mut sim.world.as_dim_world(pdim), &mut sim.scheduler, now, hit.pos)
-                        {
+                        } else if let Some(interacted) = interact_block(
+                            &mut sim.world.as_dim_world(pdim),
+                            &mut sim.dim_schedulers[dim_index(pdim)],
+                            now,
+                            hit.pos,
+                        ) {
                             block_changes.extend(interacted);
                         } else {
                             let offhand = hand == InteractionHand::OffHand;
@@ -6764,7 +6949,7 @@ fn process_event(
                                             let mut dw = sim.world.as_dim_world(pdim);
                                             schedule_adjacent_fluids(
                                                 &mut dw,
-                                                &mut sim.scheduler,
+                                                &mut sim.dim_schedulers[dim_index(pdim)],
                                                 now,
                                                 fpos,
                                                 pdim == DimensionId::Nether,
@@ -6812,7 +6997,7 @@ fn process_event(
                                         let mut dw = sim.world.as_dim_world(pdim);
                                         schedule_adjacent_fluids(
                                             &mut dw,
-                                            &mut sim.scheduler,
+                                            &mut sim.dim_schedulers[dim_index(pdim)],
                                             now,
                                             fpos,
                                             pdim == DimensionId::Nether,
@@ -6980,7 +7165,7 @@ fn process_event(
                                         }
                                         block_changes.extend(propagate_neighbor_updates(
                                             &mut sim.world.as_dim_world(pdim),
-                                            &mut sim.scheduler,
+                                            &mut sim.dim_schedulers[dim_index(pdim)],
                                             now,
                                             &seeds,
                                         ));
@@ -7429,7 +7614,7 @@ fn process_event(
                     _ => {}
                 }
 
-                stream_chunks_for_player(p, &mut sim.overworld_tickets);
+                stream_chunks_for_player(p, &mut sim.dim_tickets);
             }
 
             if let Some(pos) = pending_open_menu {
@@ -7447,7 +7632,7 @@ fn process_event(
             if let Some((vkind, etype, vpos, vyaw)) = pending_vehicle_spawn {
                 let eid = sim.alloc_entity_id();
                 if let Some(vent) = sim.live_entities.spawn_vehicle(eid, vkind, etype, vpos, vyaw) {
-                    sim.spawn_world_entity(vent);
+                    sim.spawn_world_entity_in(pdim, vent);
                 }
             }
 
@@ -7526,14 +7711,16 @@ fn process_event(
                 if let Some(ent) = WorldEntity::spawn_projectile(
                     eid, pkind, owner_eid, origin, pyaw, ppitch, speed, dmg,
                 ) {
-                    sim.spawn_world_entity(ent);
+                    sim.spawn_world_entity_in(pdim, ent);
                 }
             }
 
             for (ev_type, ev_pos, ev_data) in pending_level_events {
                 let lpkt = encode_play_level_event(ev_type, ev_pos, ev_data, false);
                 for (_, other) in sim.players.iter() {
-                    let _ = other.tx.send(lpkt.clone());
+                    if other.dimension == pdim {
+                        let _ = other.tx.send(lpkt.clone());
+                    }
                 }
             }
 
@@ -7566,10 +7753,12 @@ fn process_event(
                     )
                     .ok();
                     sim.wither_bosses.push(wstate);
-                    sim.spawn_world_entity(went);
+                    sim.spawn_world_entity_in(pdim, went);
                     if let Some(bpkt) = add_bar {
                         for (_, other) in sim.players.iter() {
-                            let _ = other.tx.send(bpkt.clone());
+                            if other.dimension == pdim {
+                                let _ = other.tx.send(bpkt.clone());
+                            }
                         }
                     }
                 }
@@ -7593,7 +7782,7 @@ fn process_event(
             for (pos, vel, stack, delay) in drop_spawns {
                 let eid = sim.alloc_entity_id();
                 let ent = WorldEntity::spawn_item(eid, pos, vel, stack, delay);
-                sim.spawn_world_entity(ent);
+                sim.spawn_world_entity_in(pdim, ent);
             }
 
             if let Some(target_eid) = pending_attack {
@@ -7721,11 +7910,13 @@ fn process_event(
                         }
                     }
                     if died {
-                        sim.entities.remove(th);
-                        sim.live_entities.remove_entity(target_eid);
+                        let mdim = sim.entity_dim(target_eid);
+                        sim.remove_world_entity(th);
                         let rm = encode_play_remove_entities(&[target_eid]);
                         for (_, p) in sim.players.iter() {
-                            let _ = p.tx.send(rm.clone());
+                            if p.dimension == mdim {
+                                let _ = p.tx.send(rm.clone());
+                            }
                         }
                         if let Some((dpos, mtype)) = mob_death_drop {
                             for drop in entity_loot(&mtype) {
@@ -7736,13 +7927,16 @@ fn process_event(
                                 };
                                 let cnt = drop.min_count.max(1).saturating_add(bonus);
                                 let ieid = sim.alloc_entity_id();
-                                sim.spawn_world_entity(WorldEntity::spawn_item(
-                                    ieid,
-                                    Vec3::new(dpos.x, dpos.y + 0.5, dpos.z),
-                                    Vec3::new(0.0, 0.2, 0.0),
-                                    ItemStack::new(drop.item_id, cnt),
-                                    10,
-                                ));
+                                sim.spawn_world_entity_in(
+                                    mdim,
+                                    WorldEntity::spawn_item(
+                                        ieid,
+                                        Vec3::new(dpos.x, dpos.y + 0.5, dpos.z),
+                                        Vec3::new(0.0, 0.2, 0.0),
+                                        ItemStack::new(drop.item_id, cnt),
+                                        10,
+                                    ),
+                                );
                             }
                             // Grant vanilla mob-kill experience (+5 XP)
                             if let Some(p) = sim.players.get_mut(handle) {
@@ -7808,13 +8002,16 @@ fn process_event(
                             }
                             if let Some(star) = mc_data::items::item_by_name("minecraft:nether_star") {
                                 let se = sim.alloc_entity_id();
-                                sim.spawn_world_entity(WorldEntity::spawn_item(
-                                    se,
-                                    pos,
-                                    Vec3::new(0.0, 0.2, 0.0),
-                                    ItemStack::new(star.id, 1),
-                                    10,
-                                ));
+                                sim.spawn_world_entity_in(
+                                    pdim,
+                                    WorldEntity::spawn_item(
+                                        se,
+                                        pos,
+                                        Vec3::new(0.0, 0.2, 0.0),
+                                        ItemStack::new(star.id, 1),
+                                        10,
+                                    ),
+                                );
                             }
                             if let Some(p) = sim.players.get_mut(handle) {
                                 add_experience_points(&mut p.xp_level, &mut p.xp_progress, &mut p.xp_total, xp_reward);
@@ -7948,7 +8145,7 @@ fn process_event(
                                     p.pitch,
                                     0,
                                 ));
-                                stream_chunks_for_player(p, &mut sim.overworld_tickets);
+                                stream_chunks_for_player(p, &mut sim.dim_tickets);
                                 if th == handle {
                                     moved = Some((p.entity_id, p.pos, p.yaw, p.pitch, p.on_ground));
                                 }
@@ -7968,7 +8165,7 @@ fn process_event(
                             block_changes.push((pos, state));
                             block_changes.extend(propagate_neighbor_updates(
                                 &mut sim.world.as_dim_world(pdim),
-                                &mut sim.scheduler,
+                                &mut sim.dim_schedulers[dim_index(pdim)],
                                 now,
                                 &[pos],
                             ));
@@ -8317,7 +8514,7 @@ fn process_event(
                     CommandAction::Summon { entity_type, pos } => {
                         let eid = sim.alloc_entity_id();
                         let msg = if let Some(ent) = WorldEntity::spawn_mob(eid, &entity_type, pos) {
-                            sim.spawn_world_entity(ent);
+                            sim.spawn_world_entity_in(pdim, ent);
                             format!("Summoned new {entity_type} (entity #{eid})")
                         } else {
                             format!("Unknown entity type: {entity_type}")
@@ -8341,8 +8538,7 @@ fn process_event(
                                 .map(|(h, e)| (h, e.entity_id))
                                 .collect();
                             for (h, eid) in to_rm {
-                                sim.entities.remove(h);
-                                sim.live_entities.remove_entity(eid);
+                                sim.remove_world_entity(h);
                                 killed_eids.push(eid);
                             }
                             for (ph, p) in sim.players.iter() {
@@ -8357,8 +8553,7 @@ fn process_event(
                                 .map(|(h, e)| (h, e.entity_id))
                                 .collect();
                             for (h, eid) in all_handles {
-                                sim.entities.remove(h);
-                                sim.live_entities.remove_entity(eid);
+                                sim.remove_world_entity(h);
                                 killed_eids.push(eid);
                             }
                         }
@@ -8532,7 +8727,7 @@ fn process_event(
                             p.pos = new_pos;
                             p.yaw = yaw;
                             p.pitch = pitch;
-                            stream_chunks_for_player(p, &mut sim.overworld_tickets);
+                            stream_chunks_for_player(p, &mut sim.dim_tickets);
                         }
                         let vp =
                             encode_play_entity_position_sync(vid, new_pos, yaw, pitch, on_ground);
@@ -8937,7 +9132,7 @@ fn process_event(
             PlayExtra4Serverbound::ClientInformation { view_distance, .. } => {
                 if let Some(p) = sim.players.get_mut(handle) {
                     p.view_distance = (view_distance as i32).clamp(2, 32);
-                    stream_chunks_for_player_ex(p, &mut sim.overworld_tickets, true);
+                    stream_chunks_for_player_ex(p, &mut sim.dim_tickets, true);
                 }
             }
             PlayExtra4Serverbound::PlayerLoaded => {}
@@ -9239,10 +9434,8 @@ fn process_event(
         TickEvent::Disconnect { handle } => {
             if let Some(removed) = sim.players.remove(handle) {
                 sim.fishing.cancel(removed.entity_id);
-                if removed.dimension == DimensionId::Overworld {
-                    for &cp in &removed.loaded_chunks {
-                        sim.overworld_tickets.remove_player_ticket(cp);
-                    }
+                for &cp in &removed.loaded_chunks {
+                    sim.tickets_mut(removed.dimension).remove_player_ticket(cp);
                 }
                 sim.sleep_manager.wake_player(removed.entity_id);
                 if let Some((vid, remaining)) = sim.live_entities.dismount_rider(removed.entity_id) {

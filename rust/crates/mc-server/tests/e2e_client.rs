@@ -3087,6 +3087,80 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     assert!(got_crit_anim, "Expected falling Attack to emit Animate(CRITICAL_HIT)");
     assert!(got_overworld_respawn, "Expected /dimension overworld to respawn player cleanly");
 
+    // Step 24: Multi-dimension scheduled ticks & entity dimension isolation (Nether FallingBlock)
+    let stone_id = default_state_id("minecraft:stone").unwrap().0 as i32;
+    let sand_id = default_state_id("minecraft:sand").unwrap().0 as i32;
+    let falling_etype_id =
+        static_registry_protocol_id("minecraft:entity_type", "minecraft:falling_block").unwrap() as i32;
+    assert_ne!(stone_id, sand_id);
+    c1.write_raw_packet(&encode_serverbound_chat_command("dimension nether"))
+        .await
+        .unwrap();
+    let mut got_nether_respawn2 = false;
+    let mut got_nether_pos2 = false;
+    for _ in 0..2000 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::RESPAWN {
+            got_nether_respawn2 = true;
+        } else if got_nether_respawn2 && pid == packet_ids::play::clientbound::PLAYER_POSITION {
+            got_nether_pos2 = true;
+            break;
+        }
+    }
+    assert!(got_nether_respawn2 && got_nether_pos2, "Expected /dimension nether respawn and teleport in Step 24");
+
+    // Create floor at (4, 62, 4), air at (4, 63, 4), then unsupported sand at (4, 64, 4) -> Nether scheduler spawns FallingBlock & solidifies at (4, 63, 4)
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 4 62 4 minecraft:stone"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 4 63 4 minecraft:air"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 4 64 4 minecraft:sand"))
+        .await
+        .unwrap();
+
+    let mut got_nether_falling_entity = false;
+    let mut got_nether_sand_landed = false;
+    for _ in 0..2000 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::ADD_ENTITY {
+            let _eid = r.read_varint().unwrap();
+            let _uid = r.read_uuid().unwrap();
+            let etype = r.read_varint().unwrap();
+            if etype == falling_etype_id {
+                got_nether_falling_entity = true;
+            }
+        } else if pid == packet_ids::play::clientbound::BLOCK_UPDATE {
+            let pos = r.read_block_pos().unwrap();
+            let st = r.read_varint().unwrap();
+            if pos == BlockPos::new(4, 63, 4) && st == sand_id {
+                got_nether_sand_landed = true;
+            }
+        }
+        if got_nether_falling_entity && got_nether_sand_landed {
+            break;
+        }
+    }
+    assert!(
+        got_nether_falling_entity,
+        "Expected Nether TickScheduler to spawn FallingBlock entity"
+    );
+    assert!(
+        got_nether_sand_landed,
+        "Expected Nether FallingBlock entity to solidify sand at (4, 63, 4)"
+    );
+
     let _ = shutdown_tx.send(());
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(e2e_world);
