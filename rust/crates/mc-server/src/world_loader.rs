@@ -488,9 +488,18 @@ impl WorldStore {
     }
 
     pub fn relight_block(&mut self, pos: BlockPos) -> DirtyLightSections {
+        self.relight_block_in(DimensionId::Overworld, pos)
+    }
+
+    pub fn relight_block_in(&mut self, dim: DimensionId, pos: BlockPos) -> DirtyLightSections {
         let cp = pos.chunk_pos();
-        let _ = self.get_or_load_chunk(cp);
-        LightEngine::update_at(&mut self.chunks, pos)
+        let _ = self.get_or_load_chunk_in(dim, cp);
+        let map = match dim {
+            DimensionId::Overworld => &mut self.chunks,
+            DimensionId::Nether => &mut self.nether_chunks,
+            DimensionId::End => &mut self.end_chunks,
+        };
+        LightEngine::update_at(map, pos)
     }
 
     pub fn set_block_and_relight(
@@ -498,9 +507,23 @@ impl WorldStore {
         pos: BlockPos,
         state: BlockStateId,
     ) -> Option<(BlockStateId, DirtyLightSections)> {
+        self.set_block_and_relight_in(DimensionId::Overworld, pos, state)
+    }
+
+    pub fn set_block_and_relight_in(
+        &mut self,
+        dim: DimensionId,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> Option<(BlockStateId, DirtyLightSections)> {
         let cp = pos.chunk_pos();
-        let _ = self.get_or_load_chunk(cp);
-        let chunk = self.chunks.get_mut(&cp)?;
+        let _ = self.get_or_load_chunk_in(dim, cp);
+        let map = match dim {
+            DimensionId::Overworld => &mut self.chunks,
+            DimensionId::Nether => &mut self.nether_chunks,
+            DimensionId::End => &mut self.end_chunks,
+        };
+        let chunk = map.get_mut(&cp)?;
         let old = chunk.set_block((pos.x & 15) as usize, pos.y, (pos.z & 15) as usize, state)?;
         if old.block_name() != state.block_name() {
             chunk.block_entities.remove(&pos);
@@ -509,7 +532,7 @@ impl WorldStore {
             }
         }
         let dirty_light = if old != state {
-            LightEngine::update_at(&mut self.chunks, pos)
+            LightEngine::update_at(map, pos)
         } else {
             DirtyLightSections::default()
         };
@@ -536,9 +559,22 @@ impl WorldStore {
     }
 
     pub fn ensure_block_entity(&mut self, pos: BlockPos) -> Option<&mut BlockEntity> {
-        let state = self.get_block(pos);
+        self.ensure_block_entity_in(DimensionId::Overworld, pos)
+    }
+
+    pub fn ensure_block_entity_in(
+        &mut self,
+        dim: DimensionId,
+        pos: BlockPos,
+    ) -> Option<&mut BlockEntity> {
+        let state = self.get_block_in(dim, pos);
         let cp = pos.chunk_pos();
-        let chunk = self.chunks.get_mut(&cp)?;
+        let map = match dim {
+            DimensionId::Overworld => &mut self.chunks,
+            DimensionId::Nether => &mut self.nether_chunks,
+            DimensionId::End => &mut self.end_chunks,
+        };
+        let chunk = map.get_mut(&cp)?;
         if !chunk.block_entities.contains_key(&pos) {
             if let Some(be) = Self::default_block_entity(pos, state) {
                 chunk.block_entities.insert(pos, be);
@@ -549,19 +585,54 @@ impl WorldStore {
     }
 
     pub fn get_block_entity(&self, pos: BlockPos) -> Option<&BlockEntity> {
-        self.chunks.get(&pos.chunk_pos())?.block_entities.get(&pos)
+        self.get_block_entity_in(DimensionId::Overworld, pos)
+    }
+
+    pub fn get_block_entity_in(&self, dim: DimensionId, pos: BlockPos) -> Option<&BlockEntity> {
+        let map = match dim {
+            DimensionId::Overworld => &self.chunks,
+            DimensionId::Nether => &self.nether_chunks,
+            DimensionId::End => &self.end_chunks,
+        };
+        map.get(&pos.chunk_pos())?.block_entities.get(&pos)
     }
 
     pub fn get_block_entity_mut(&mut self, pos: BlockPos) -> Option<&mut BlockEntity> {
+        self.get_block_entity_mut_in(DimensionId::Overworld, pos)
+    }
+
+    pub fn get_block_entity_mut_in(
+        &mut self,
+        dim: DimensionId,
+        pos: BlockPos,
+    ) -> Option<&mut BlockEntity> {
         let cp = pos.chunk_pos();
-        let chunk = self.chunks.get_mut(&cp)?;
+        let map = match dim {
+            DimensionId::Overworld => &mut self.chunks,
+            DimensionId::Nether => &mut self.nether_chunks,
+            DimensionId::End => &mut self.end_chunks,
+        };
+        let chunk = map.get_mut(&cp)?;
         chunk.dirty = true;
         chunk.block_entities.get_mut(&pos)
     }
 
     pub fn take_block_entity(&mut self, pos: BlockPos) -> Option<BlockEntity> {
+        self.take_block_entity_in(DimensionId::Overworld, pos)
+    }
+
+    pub fn take_block_entity_in(
+        &mut self,
+        dim: DimensionId,
+        pos: BlockPos,
+    ) -> Option<BlockEntity> {
         let cp = pos.chunk_pos();
-        let chunk = self.chunks.get_mut(&cp)?;
+        let map = match dim {
+            DimensionId::Overworld => &mut self.chunks,
+            DimensionId::Nether => &mut self.nether_chunks,
+            DimensionId::End => &mut self.end_chunks,
+        };
+        let chunk = map.get_mut(&cp)?;
         let removed = chunk.block_entities.remove(&pos);
         if removed.is_some() {
             chunk.dirty = true;

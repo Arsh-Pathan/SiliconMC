@@ -2198,7 +2198,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
             let ser = r.read_varint().unwrap_or(-1);
             if idx == 0 && ser == 0 {
                 let flags = r.read_i8().unwrap_or(0);
-                if flags == -128 {
+                if (flags as u8 & 0x80) != 0 {
                     got_glide_meta = true;
                 }
             }
@@ -2790,10 +2790,8 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
 
     let bow = ItemStack::from_name("minecraft:bow", 1).unwrap();
     let arrows = ItemStack::from_name("minecraft:arrow", 2).unwrap();
-    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &bow))
-        .await
-        .unwrap();
-    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(37, &arrows))
+    let iron_pick = ItemStack::from_name("minecraft:iron_pickaxe", 1).unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &iron_pick))
         .await
         .unwrap();
     c1.write_raw_packet(&encode_sb_change_game_mode(0)).await.unwrap();
@@ -2805,6 +2803,14 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     ))
     .await
     .unwrap();
+    c1.write_raw_packet(&encode_sb_change_game_mode(1)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(36, &bow))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(37, &arrows))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_change_game_mode(0)).await.unwrap();
     c1.write_raw_packet(&encode_serverbound_use_item(InteractionHand::MainHand, 193, 0.0, 0.0))
         .await
         .unwrap();
@@ -2850,6 +2856,156 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     assert!(got_farmland, "Expected Hoe right-click to till grass_block -> farmland");
     assert!(got_ore_xp, "Expected SetExperience upon mining diamond_ore in Survival");
     assert!(got_arrow_consumed, "Expected Bow use in Survival to consume 1 arrow from slot 37");
+
+    // Step 22: Split-TCP chunk burst stability, SwapItemWithOffhand, XP bottle, Fall damage (water vs stone), and wrong-tool harvest gating
+    c1.write_raw_packet(&encode_sb_change_game_mode(1)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("effect give @p minecraft:instant_health 1 5"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 105 49 -2 water"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 105 50 -2 air"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 106 49 -2 stone"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 106 50 -2 air"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 107 50 -2 obsidian"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("setblock 108 50 -2 stone"))
+        .await
+        .unwrap();
+    let emerald = ItemStack::from_name("minecraft:emerald", 1).unwrap();
+    let xp_bottle = ItemStack::from_name("minecraft:experience_bottle", 1).unwrap();
+    let stone_pick = ItemStack::from_name("minecraft:iron_pickaxe", 1).unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(38, &emerald))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(39, &xp_bottle))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_set_creative_mode_slot(40, &stone_pick))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_set_carried_item(2)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_player_action(
+        PlayerActionType::SwapItemWithOffhand,
+        BlockPos::new(0, 0, 0),
+        Direction::Down,
+        194,
+    ))
+    .await
+    .unwrap();
+
+    // Trigger Survival Experience Bottle + view-distance burst + obsidian wrong-tool break + stone pickaxe break + fall in water vs stone
+    c1.write_raw_packet(&encode_sb_change_game_mode(0)).await.unwrap();
+    c1.write_raw_packet(&encode_sb_set_carried_item(3)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_use_item(InteractionHand::MainHand, 195, 0.0, 0.0))
+        .await
+        .unwrap();
+    // Mine obsidian with empty hand -> should break without dropping
+    c1.write_raw_packet(&encode_sb_set_carried_item(8)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_player_action(
+        PlayerActionType::StopDestroyBlock,
+        BlockPos::new(107, 50, -2),
+        Direction::Up,
+        196,
+    ))
+    .await
+    .unwrap();
+    // Mine stone with iron_pickaxe -> MUST spawn dropped item entity (proving earlier obsidian drop window elapsed)
+    c1.write_raw_packet(&encode_sb_set_carried_item(4)).await.unwrap();
+    c1.write_raw_packet(&encode_serverbound_player_action(
+        PlayerActionType::StopDestroyBlock,
+        BlockPos::new(108, 50, -2),
+        Direction::Up,
+        197,
+    ))
+    .await
+    .unwrap();
+    // Concurrent view-distance resize + movement bursts across split connection
+    c1.write_raw_packet(&encode_sb_play_client_information("en_us", 4))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_move_pos_air(105.5, 58.0, -1.5))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_move_pos(105.5, 49.0, -1.5))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_move_pos_air(106.5, 58.0, -1.5))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_move_pos(106.5, 50.0, -1.5))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_play_client_information("en_us", 2))
+        .await
+        .unwrap();
+
+    let emerald_id = mc_data::items::item_by_name("minecraft:emerald").unwrap().id as i32;
+    let item_etype_id = mc_data::static_registry_protocol_id("minecraft:entity_type", "minecraft:item").unwrap();
+    let mut got_offhand_emerald = false;
+    let mut got_stone_fall_dmg = false;
+    let mut saw_xp_bottle_xp = false;
+    let mut obsidian_dropped = false;
+    let mut got_cobble_drop = false;
+    let mut obs_cleared = false;
+    for _ in 0..800 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::CONTAINER_SET_SLOT {
+            let cid = r.read_i8().unwrap_or(0);
+            let _sid = r.read_varint().unwrap();
+            let slot = r.read_i16().unwrap();
+            let cnt = r.read_varint().unwrap_or(0);
+            if cid == 0 && slot == 45 && cnt == 1 && r.read_varint().unwrap_or(0) == emerald_id {
+                got_offhand_emerald = true;
+            }
+        } else if pid == packet_ids::play::clientbound::SET_HEALTH {
+            let hp = r.read_f32().unwrap_or(20.0);
+            if (14.5..=15.5).contains(&hp) {
+                got_stone_fall_dmg = true;
+            }
+        } else if pid == packet_ids::play::clientbound::SET_EXPERIENCE {
+            saw_xp_bottle_xp = true;
+        } else if pid == packet_ids::play::clientbound::BLOCK_UPDATE {
+            let pos = r.read_block_pos().unwrap();
+            let st = r.read_varint().unwrap();
+            if pos == BlockPos::new(107, 50, -2) && st == 0 {
+                obs_cleared = true;
+            }
+        } else if pid == packet_ids::play::clientbound::ADD_ENTITY {
+            let _eid = r.read_varint().unwrap();
+            let _uid = r.read_uuid().unwrap();
+            let etype = r.read_varint().unwrap();
+            let ex = r.read_f64().unwrap();
+            let _ey = r.read_f64().unwrap();
+            let ez = r.read_f64().unwrap();
+            if etype == item_etype_id && (ex - 107.5).abs() < 0.5 && (ez - (-1.5)).abs() < 0.5 {
+                obsidian_dropped = true;
+            } else if etype == item_etype_id && (ex - 108.5).abs() < 0.5 && (ez - (-1.5)).abs() < 0.5 {
+                got_cobble_drop = true;
+            }
+        }
+        if got_offhand_emerald && got_stone_fall_dmg && saw_xp_bottle_xp && obs_cleared && got_cobble_drop {
+            break;
+        }
+    }
+    assert!(got_offhand_emerald, "Expected SwapItemWithOffhand to move emerald to slot 45");
+    assert!(got_stone_fall_dmg, "Expected 8-block fall onto stone (after 0-dmg water fall) to deal fall damage");
+    assert!(saw_xp_bottle_xp, "Expected experience_bottle to grant SetExperience");
+    assert!(obs_cleared && !obsidian_dropped, "Expected bare-hand obsidian mining to clear block without item drop");
+    assert!(got_cobble_drop, "Expected mining stone with iron_pickaxe to drop cobblestone");
 
     let _ = shutdown_tx.send(());
     let _ = server_task.await;

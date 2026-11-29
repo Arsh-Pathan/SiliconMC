@@ -8,6 +8,7 @@ pub mod packets_extra3;
 pub mod packets_extra4;
 pub mod packets_extra5;
 pub mod packets_extra6;
+pub mod packets_extra7;
 
 pub use buf::*;
 pub use crypto::*;
@@ -19,3 +20,4 @@ pub use packets_extra3::*;
 pub use packets_extra4::*;
 pub use packets_extra5::*;
 pub use packets_extra6::*;
+pub use packets_extra7::*;
