@@ -15,9 +15,9 @@ use mc_world::{Chunk, ChunkSection, LightEngine, PaletteStrategy, PalettedStorag
 use std::collections::BTreeMap;
 
 pub const NETHER_MIN_SECTION_Y: i32 = 0;
-pub const NETHER_SECTION_COUNT: usize = 8; // Y = 0..128
+pub const NETHER_SECTION_COUNT: usize = 16; // Y = 0..256 (vanilla the_nether height)
 pub const END_MIN_SECTION_Y: i32 = 0;
-pub const END_SECTION_COUNT: usize = 8; // Y = 0..128
+pub const END_SECTION_COUNT: usize = 16; // Y = 0..256 (vanilla the_end height)
 
 #[inline]
 fn gradient_y(y: i32, from_y: i32, to_y: i32, from_v: f32, to_v: f32) -> f32 {
@@ -682,14 +682,14 @@ mod tests {
 
         let nether = NetherGenerator::new(263_2026);
         let nc = nether.generate_chunk(ChunkPos::new(0, 0), &datapacks);
-        assert_eq!(nc.sections.len(), 8);
+        assert_eq!(nc.sections.len(), 16);
         assert_eq!(nc.get_block(0, 0, 0), BlockStateId::BEDROCK);
         assert_eq!(nc.get_block(0, 127, 0), BlockStateId::BEDROCK);
         assert!(NETHER_BIOME_NAMES.contains(&nether.sample_biome_name(0, 0)));
 
         let end = EndGenerator::new(263_2026);
         let ec = end.generate_chunk(ChunkPos::new(0, 0), &datapacks);
-        assert_eq!(ec.sections.len(), 8);
+        assert_eq!(ec.sections.len(), 16);
         assert_eq!(end.sample_biome_name(0, 0), "minecraft:the_end");
         // Central End island must have solid end_stone blocks around (0, 50..65, 0)
         let end_stone = default_state_id("minecraft:end_stone").unwrap();

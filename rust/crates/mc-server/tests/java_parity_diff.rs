@@ -272,6 +272,53 @@ fn encode_config_brand_and_info() -> (Vec<u8>, Vec<u8>) {
     (brand.into_bytes(), info.into_bytes())
 }
 
+fn skip_paletted_container(r: &mut PacketReader<'_>, max_indirect_bits: u8, entries: usize) -> Result<(), ()> {
+    let bits = r.read_u8().map_err(|_| ())?;
+    if bits == 0 {
+        let _ = r.read_varint().map_err(|_| ())?;
+        return Ok(());
+    }
+    if bits <= max_indirect_bits {
+        let len = r.read_varint().map_err(|_| ())?;
+        for _ in 0..len {
+            let _ = r.read_varint().map_err(|_| ())?;
+        }
+    }
+    let vals_per_long = 64 / (bits as usize).max(1);
+    let longs = (entries + vals_per_long - 1) / vals_per_long;
+    for _ in 0..longs {
+        let _ = r.read_i64().map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+/// Parse `ClientboundLevelChunkWithLightPacket`'s chunk buffer and count exact decoded `LevelChunkSection`s.
+fn parse_chunk_section_count(r: &mut PacketReader<'_>) -> usize {
+    let _cx = r.read_i32().unwrap();
+    let _cz = r.read_i32().unwrap();
+    let hm_cnt = r.read_varint().unwrap();
+    for _ in 0..hm_cnt {
+        let _ht = r.read_varint().unwrap();
+        let arr_len = r.read_varint().unwrap();
+        for _ in 0..arr_len {
+            let _ = r.read_i64().unwrap();
+        }
+    }
+    let data_len = r.read_varint().unwrap() as usize;
+    let sec_bytes = r.read_bytes(data_len).unwrap();
+    let mut sr = PacketReader::new(sec_bytes);
+    let mut sections = 0usize;
+    while sr.remaining() > 0 {
+        let _blocks = sr.read_i16().unwrap();
+        let _fluids = sr.read_i16().unwrap();
+        skip_paletted_container(&mut sr, 8, 4096).expect("Invalid block paletted container");
+        skip_paletted_container(&mut sr, 3, 64).expect("Invalid biome paletted container");
+        sections += 1;
+    }
+    assert_eq!(sr.remaining(), 0, "Unconsumed trailing bytes in chunk sections buffer");
+    sections
+}
+
 #[derive(Debug)]
 struct JoinSnapshot {
     login_uuid: Uuid,
@@ -294,6 +341,7 @@ struct JoinSnapshot {
     saw_held_slot: bool,
     saw_container_content: bool,
     chunks_received: usize,
+    overworld_chunk_sections: Option<usize>,
 }
 
 async fn connect_play_and_snapshot(addr: SocketAddr, username: &str) -> (FramedConnection, JoinSnapshot) {
@@ -388,6 +436,7 @@ async fn connect_play_and_snapshot(addr: SocketAddr, username: &str) -> (FramedC
     let mut saw_held_slot = false;
     let mut saw_container_content = false;
     let mut chunks_received = 0usize;
+    let mut overworld_chunk_sections = None;
 
     for _ in 0..800 {
         let raw = tokio::time::timeout(Duration::from_secs(10), conn.read_raw_packet())
@@ -455,6 +504,9 @@ async fn connect_play_and_snapshot(addr: SocketAddr, username: &str) -> (FramedC
             conn.write_raw_packet(&ack.into_bytes()).await.unwrap();
         } else if pid == packet_ids::play::clientbound::LEVEL_CHUNK_WITH_LIGHT {
             chunks_received += 1;
+            if overworld_chunk_sections.is_none() {
+                overworld_chunk_sections = Some(parse_chunk_section_count(&mut r));
+            }
         } else if pid == packet_ids::play::clientbound::PLAYER_POSITION {
             let tp_id = r.read_varint().unwrap();
             let px = r.read_f64().unwrap();
@@ -501,6 +553,7 @@ async fn connect_play_and_snapshot(addr: SocketAddr, username: &str) -> (FramedC
             saw_held_slot,
             saw_container_content,
             chunks_received,
+            overworld_chunk_sections,
         },
     )
 }
@@ -525,6 +578,10 @@ struct GameplayOutcome {
     got_xp_level_5: bool,
     nether_respawn: Option<(String, i32, bool)>,
     nether_chunks: usize,
+    nether_chunk_sections: Option<usize>,
+    end_respawn: Option<(String, i32, bool)>,
+    end_chunks: usize,
+    end_chunk_sections: Option<usize>,
 }
 
 async fn pump_until<F>(
@@ -688,10 +745,19 @@ async fn pump_until<F>(
             }
             let _pcd = r.read_varint().unwrap();
             let r_sea = r.read_varint().unwrap();
-            out.nether_respawn = Some((dim_name, r_sea, r_is_flat));
+            if dim_name == "minecraft:the_nether" {
+                out.nether_respawn = Some((dim_name, r_sea, r_is_flat));
+            } else if dim_name == "minecraft:the_end" {
+                out.end_respawn = Some((dim_name, r_sea, r_is_flat));
+            }
         } else if pid == packet_ids::play::clientbound::LEVEL_CHUNK_WITH_LIGHT {
-            if out.nether_respawn.is_some() {
+            let sec_cnt = parse_chunk_section_count(&mut r);
+            if out.end_respawn.is_some() {
+                out.end_chunks += 1;
+                out.end_chunk_sections = Some(sec_cnt);
+            } else if out.nether_respawn.is_some() {
                 out.nether_chunks += 1;
+                out.nether_chunk_sections = Some(sec_cnt);
             }
         } else if pid == packet_ids::play::clientbound::CHUNK_BATCH_FINISHED {
             let _bs = r.read_varint().unwrap();
@@ -877,6 +943,17 @@ async fn run_identical_gameplay(conn: &mut FramedConnection, player_name: &str) 
     })
     .await;
 
+    // Phase E: Cross-dimension transfer to The End (/execute in minecraft:the_end run tp ...)
+    conn.write_raw_packet(&encode_serverbound_chat_command(&format!(
+        "execute in minecraft:the_end run tp {player_name} 0 80 0"
+    )))
+    .await
+    .unwrap();
+    pump_until(conn, &mut out, Duration::from_secs(6), |o| {
+        o.end_respawn.is_some() && o.end_chunks >= 1
+    })
+    .await;
+
     out
 }
 
@@ -962,6 +1039,8 @@ async fn blackbox_differential_parity_against_live_java_26_3_server() {
     assert_eq!(r_snap.saw_held_slot, j_snap.saw_held_slot);
     assert_eq!(r_snap.saw_container_content, j_snap.saw_container_content);
     assert!(j_snap.chunks_received >= 1 && r_snap.chunks_received >= 1);
+    assert_eq!(r_snap.overworld_chunk_sections, Some(24), "Overworld section count mismatch vs vanilla 24");
+    assert_eq!(j_snap.overworld_chunk_sections, Some(24));
 
     // 3. Grant OP to ParityBot on live Java server.jar console, then execute full differential suite
     if let Some(ref mut stdin) = java_srv.stdin {
@@ -989,6 +1068,12 @@ async fn blackbox_differential_parity_against_live_java_26_3_server() {
     assert!(j_out.got_xp_level_5 && r_out.got_xp_level_5, "xp add 5 levels mismatch: java={j_out:?} rust={r_out:?}");
     assert!(j_out.nether_respawn.is_some() && r_out.nether_respawn == j_out.nether_respawn, "Nether RESPAWN mismatch: java={j_out:?} rust={r_out:?}");
     assert!(j_out.nether_chunks >= 1 && r_out.nether_chunks >= 1, "Nether chunk stream mismatch: java={j_out:?} rust={r_out:?}");
+    assert_eq!(r_out.nether_chunk_sections, j_out.nether_chunk_sections, "Nether chunk sections count mismatch");
+    assert_eq!(r_out.nether_chunk_sections, Some(16), "Nether must send 16 sections (height=256)");
+    assert!(j_out.end_respawn.is_some() && r_out.end_respawn == j_out.end_respawn, "End RESPAWN mismatch: java={j_out:?} rust={r_out:?}");
+    assert!(j_out.end_chunks >= 1 && r_out.end_chunks >= 1, "End chunk stream mismatch: java={j_out:?} rust={r_out:?}");
+    assert_eq!(r_out.end_chunk_sections, j_out.end_chunk_sections, "End chunk sections count mismatch");
+    assert_eq!(r_out.end_chunk_sections, Some(16), "End must send 16 sections (height=256)");
 
     drop(j_conn);
     drop(r_conn);
