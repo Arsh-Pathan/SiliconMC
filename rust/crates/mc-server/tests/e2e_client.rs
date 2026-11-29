@@ -3007,6 +3007,86 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     assert!(obs_cleared && !obsidian_dropped, "Expected bare-hand obsidian mining to clear block without item drop");
     assert!(got_cobble_drop, "Expected mining stone with iron_pickaxe to drop cobblestone");
 
+    // Step 23: Multi-dimension /fill in The End, Critical Hit melee Animate(CRITICAL_HIT), & clean /dimension overworld return
+    c1.write_raw_packet(&encode_serverbound_chat_command("fill 110 50 -2 111 50 -2 gold_block"))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("summon cow 106 50 -2"))
+        .await
+        .unwrap();
+    let cow_etype_id = mc_data::static_registry_protocol_id("minecraft:entity_type", "minecraft:cow").unwrap();
+    let gold_id = mc_data::default_state_id("minecraft:gold_block").unwrap().0 as i32;
+    let mut got_fill_0 = false;
+    let mut got_fill_1 = false;
+    let mut spawned_cow_eid = None;
+    for _ in 0..800 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::BLOCK_UPDATE {
+            let pos = r.read_block_pos().unwrap();
+            let st = r.read_varint().unwrap();
+            if pos == BlockPos::new(110, 50, -2) && st == gold_id {
+                got_fill_0 = true;
+            } else if pos == BlockPos::new(111, 50, -2) && st == gold_id {
+                got_fill_1 = true;
+            }
+        } else if pid == packet_ids::play::clientbound::ADD_ENTITY {
+            let eid = r.read_varint().unwrap();
+            let _uid = r.read_uuid().unwrap();
+            let etype = r.read_varint().unwrap();
+            if etype == cow_etype_id {
+                spawned_cow_eid = Some(eid);
+            }
+        }
+        if got_fill_0 && got_fill_1 && spawned_cow_eid.is_some() {
+            break;
+        }
+    }
+    assert!(got_fill_0 && got_fill_1, "Expected /fill in active End dimension to place gold_block");
+    let cow_eid = spawned_cow_eid.expect("Expected summoned cow entity");
+
+    // Fall slightly in air (on_ground = false, fall_distance > 0) and Attack cow -> CRITICAL_HIT
+    c1.write_raw_packet(&encode_sb_move_pos_air(106.5, 52.0, -1.5))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_sb_move_pos_air(106.5, 51.4, -1.5))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_attack(cow_eid))
+        .await
+        .unwrap();
+    c1.write_raw_packet(&encode_serverbound_chat_command("dimension overworld"))
+        .await
+        .unwrap();
+    let mut got_crit_anim = false;
+    let mut got_overworld_respawn = false;
+    for _ in 0..800 {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(4), c1.read_raw_packet())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = PacketReader::new(&raw);
+        let pid = r.read_varint().unwrap();
+        if pid == packet_ids::play::clientbound::ANIMATE {
+            let eid = r.read_varint().unwrap();
+            let act = r.read_u8().unwrap_or(255);
+            if eid == cow_eid && act == mc_proto::animate_action::CRITICAL_HIT {
+                got_crit_anim = true;
+            }
+        } else if pid == packet_ids::play::clientbound::RESPAWN {
+            got_overworld_respawn = true;
+        }
+        if got_crit_anim && got_overworld_respawn {
+            break;
+        }
+    }
+    assert!(got_crit_anim, "Expected falling Attack to emit Animate(CRITICAL_HIT)");
+    assert!(got_overworld_respawn, "Expected /dimension overworld to respawn player cleanly");
+
     let _ = shutdown_tx.send(());
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(e2e_world);

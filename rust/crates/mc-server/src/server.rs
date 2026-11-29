@@ -1156,11 +1156,24 @@ impl SimState {
     }
 
     fn trigger_explosion(&mut self, center: Vec3, power: f32, fire: bool) {
+        self.trigger_explosion_in(DimensionId::Overworld, center, power, fire);
+    }
+
+    fn trigger_explosion_in(
+        &mut self,
+        dim: DimensionId,
+        center: Vec3,
+        power: f32,
+        fire: bool,
+    ) {
         let break_blocks = self.world.gamerules.tnt_explodes();
         let seed = (self.world.game_time as u64)
             .wrapping_mul(6364136223846793005)
             .wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let res = compute_and_apply_explosion(&mut self.world, center, power, fire, break_blocks, seed);
+        let res = {
+            let mut dw = self.world.as_dim_world(dim);
+            compute_and_apply_explosion(&mut dw, center, power, fire, break_blocks, seed)
+        };
         let destroyed_count = res.destroyed_blocks.len() as i32;
 
         let mut changed: Vec<(BlockPos, BlockStateId)> = res
@@ -1169,7 +1182,7 @@ impl SimState {
             .map(|(bp, _)| (*bp, BlockStateId::AIR))
             .collect();
         changed.extend(res.fire_blocks.iter().copied());
-        self.broadcast_block_changes(&changed);
+        self.broadcast_block_changes_in(dim, &changed);
 
         let particle_id =
             static_registry_protocol_id("minecraft:particle_type", "minecraft:explosion_emitter")
@@ -1178,7 +1191,11 @@ impl SimState {
             static_registry_protocol_id("minecraft:sound_event", "minecraft:entity.generic.explode")
                 .unwrap_or(0);
 
-        let phandles: Vec<PlayerHandle> = self.players.iter().map(|(h, _)| h).collect();
+        let phandles: Vec<PlayerHandle> = self
+            .players
+            .iter()
+            .filter_map(|(h, p)| if p.dimension == dim { Some(h) } else { None })
+            .collect();
         let mut dmg_targets = Vec::new();
         for ph in phandles {
             if let Some(p) = self.players.get(ph) {
@@ -1209,6 +1226,11 @@ impl SimState {
 
     fn execute_extra_command(&mut self, handle: PlayerHandle, action: ExtraCommandAction) -> String {
         let mut block_changes: Vec<(BlockPos, BlockStateId)> = Vec::new();
+        let pdim = self
+            .players
+            .get(handle)
+            .map(|p| p.dimension)
+            .unwrap_or(DimensionId::Overworld);
         let msg = match action {
             ExtraCommandAction::Reply(s) => s,
             ExtraCommandAction::Fill {
@@ -1231,14 +1253,16 @@ impl SimState {
                             let place = match mode {
                                 FillMode::Replace { filter } => {
                                     if let Some(f) = filter {
-                                        if self.world.get_block(bp).block_name() != f.block_name() {
+                                        if self.world.get_block_in(pdim, bp).block_name()
+                                            != f.block_name()
+                                        {
                                             continue;
                                         }
                                     }
                                     state
                                 }
                                 FillMode::Keep => {
-                                    if !self.world.get_block(bp).is_air() {
+                                    if !self.world.get_block_in(pdim, bp).is_air() {
                                         continue;
                                     }
                                     state
@@ -1254,7 +1278,7 @@ impl SimState {
                                 }
                                 FillMode::Destroy => state,
                             };
-                            if self.world.set_block_and_relight(bp, place).is_some() {
+                            if self.world.set_block_and_relight_in(pdim, bp, place).is_some() {
                                 block_changes.push((bp, place));
                                 count += 1;
                             }
@@ -1273,7 +1297,7 @@ impl SimState {
                 for y in src_min.y..=src_max.y {
                     for z in src_min.z..=src_max.z {
                         for x in src_min.x..=src_max.x {
-                            let st = self.world.get_block(BlockPos::new(x, y, z));
+                            let st = self.world.get_block_in(pdim, BlockPos::new(x, y, z));
                             if masked && st.is_air() {
                                 continue;
                             }
@@ -1290,7 +1314,7 @@ impl SimState {
                 }
                 let count = buf.len();
                 for (bp, st) in buf {
-                    if self.world.set_block_and_relight(bp, st).is_some() {
+                    if self.world.set_block_and_relight_in(pdim, bp, st).is_some() {
                         block_changes.push((bp, st));
                     }
                 }
@@ -1787,7 +1811,7 @@ impl SimState {
                 format!("Set the world border to {new_size:.1} blocks wide")
             }
         };
-        self.broadcast_block_changes(&block_changes);
+        self.broadcast_block_changes_in(pdim, &block_changes);
         msg
     }
 
@@ -3953,17 +3977,26 @@ impl SimState {
             }
         }
         if let Some(cpos) = closed_anim_pos {
+            let pdim = self
+                .players
+                .get(handle)
+                .map(|p| p.dimension)
+                .unwrap_or(DimensionId::Overworld);
             let open_cnt = self
                 .players
                 .iter()
-                .filter(|(_, p)| p.open_menu.as_ref().and_then(|m| m.block_pos()) == Some(cpos))
+                .filter(|(_, p)| {
+                    p.dimension == pdim && p.open_menu.as_ref().and_then(|m| m.block_pos()) == Some(cpos)
+                })
                 .count()
                 .min(255) as u8;
-            let bname = self.world.get_block(cpos).block_name();
+            let bname = self.world.get_block_in(pdim, cpos).block_name();
             if let Some(bid) = static_registry_protocol_id("minecraft:block", bname) {
                 let pkt = encode_play_block_event(cpos, 1, open_cnt, bid);
                 for (_, other) in self.players.iter() {
-                    let _ = other.tx.send(pkt.clone());
+                    if other.dimension == pdim {
+                        let _ = other.tx.send(pkt.clone());
+                    }
                 }
             }
         }
@@ -4109,13 +4142,14 @@ impl SimState {
     }
 
     fn handle_bed_interact(&mut self, handle: PlayerHandle, bed_pos: BlockPos) {
-        let Some((player_eid, player_pos, is_overworld)) = self
+        let Some((player_eid, player_pos, pdim)) = self
             .players
             .get(handle)
-            .map(|p| (p.entity_id, p.pos, p.dimension == DimensionId::Overworld))
+            .map(|p| (p.entity_id, p.pos, p.dimension))
         else {
             return;
         };
+        let is_overworld = pdim == DimensionId::Overworld;
         let total_overworld = self
             .players
             .iter()
@@ -4136,9 +4170,10 @@ impl SimState {
             pct,
         ) {
             BedInteractResult::ExplodeInDimension { pos } => {
-                let _ = self.world.set_block_and_relight(pos, BlockStateId::AIR);
-                self.broadcast_block_changes(&[(pos, BlockStateId::AIR)]);
-                self.trigger_explosion(
+                let _ = self.world.set_block_and_relight_in(pdim, pos, BlockStateId::AIR);
+                self.broadcast_block_changes_in(pdim, &[(pos, BlockStateId::AIR)]);
+                self.trigger_explosion_in(
+                    pdim,
                     Vec3::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5),
                     BED_EXPLOSION_POWER,
                     true,
@@ -4347,6 +4382,36 @@ impl SimState {
                     amount,
                 );
                 if s_out.blocked {
+                    let shield_slot = {
+                        let off = &p.inventory.slots[PlayerInventory::OFFHAND_SLOT];
+                        let held_idx = p.inventory.held_slot_index();
+                        let off_is_shield = !off.is_empty()
+                            && item_by_id(off.item_id)
+                                .map(|i| i.name == "minecraft:shield")
+                                .unwrap_or(false);
+                        if off_is_shield {
+                            Some(PlayerInventory::OFFHAND_SLOT)
+                        } else if !p.inventory.slots[held_idx].is_empty()
+                            && item_by_id(p.inventory.slots[held_idx].item_id)
+                                .map(|i| i.name == "minecraft:shield")
+                                .unwrap_or(false)
+                        {
+                            Some(held_idx)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ss) = shield_slot {
+                        let dmg_uses = (amount.floor() as i32).max(1);
+                        let seed = (self.world.game_time as u64).wrapping_add(p.entity_id as u64);
+                        if Self::apply_item_durability(&mut p.inventory.slots[ss], dmg_uses, seed)
+                            || !p.inventory.slots[ss].is_empty()
+                        {
+                            let updated = p.inventory.slots[ss].clone();
+                            let sid = p.inventory.next_state_id();
+                            let _ = p.tx.send(encode_play_container_set_slot(0, sid, ss as i16, &updated));
+                        }
+                    }
                     if s_out.shield_disabled {
                         p.shield_cooldown_ticks = SHIELD_DISABLE_TICKS;
                         p.is_blocking = false;
@@ -4450,6 +4515,30 @@ impl SimState {
             }
 
             if !totem_used {
+                if !bypasses_armor && amount > 0.0 {
+                    let armor_wear = ((amount / 4.0).floor() as i32).max(1);
+                    let seed_base = self.world.game_time as u64;
+                    for aslot in 5..=8usize {
+                        if p.inventory.slots[aslot].is_empty() {
+                            continue;
+                        }
+                        if Self::apply_item_durability(
+                            &mut p.inventory.slots[aslot],
+                            armor_wear,
+                            seed_base.wrapping_add(aslot as u64),
+                        ) || !p.inventory.slots[aslot].is_empty()
+                        {
+                            let updated = p.inventory.slots[aslot].clone();
+                            let sid = p.inventory.next_state_id();
+                            let _ = p.tx.send(encode_play_container_set_slot(
+                                0,
+                                sid,
+                                aslot as i16,
+                                &updated,
+                            ));
+                        }
+                    }
+                }
                 p.health = (p.health - effective).max(0.0);
                 p.food_exhaustion = (p.food_exhaustion + 0.1).min(40.0);
                 let _ = p
@@ -7428,7 +7517,7 @@ fn process_event(
             }
 
             if let Some((center, power, fire)) = pending_explosion {
-                sim.trigger_explosion(center, power, fire);
+                sim.trigger_explosion_in(pdim, center, power, fire);
             }
 
             if let Some(wpos) = pending_wither_spawn {
@@ -7487,7 +7576,7 @@ fn process_event(
             }
 
             if let Some(target_eid) = pending_attack {
-                let (attacker_yaw, attack_dmg, kb_bonus, looting_lvl) = sim
+                let (attacker_yaw, attack_dmg, kb_bonus, looting_lvl, fire_aspect, is_crit) = sim
                     .players
                     .get_mut(handle)
                     .map(|p| {
@@ -7505,7 +7594,7 @@ fn process_event(
                             .find(|(n, _)| n == "minecraft:sharpness")
                             .map(|(_, l)| 0.5 * (*l as f32) + 0.5)
                             .unwrap_or(0.0);
-                        let kb = enchants
+                        let mut kb = enchants
                             .iter()
                             .find(|(n, _)| n == "minecraft:knockback")
                             .map(|(_, l)| *l as f64)
@@ -7514,6 +7603,11 @@ fn process_event(
                             .iter()
                             .find(|(n, _)| n == "minecraft:looting")
                             .map(|(_, l)| *l)
+                            .unwrap_or(0);
+                        let fire_asp = enchants
+                            .iter()
+                            .find(|(n, _)| n == "minecraft:fire_aspect")
+                            .map(|(_, l)| *l as i32)
                             .unwrap_or(0);
                         let str_bonus: f32 = p
                             .effects
@@ -7527,6 +7621,11 @@ fn process_event(
                             .filter(|e| e.name == "minecraft:weakness")
                             .map(|e| 4.0 * (e.amplifier + 1) as f32)
                             .sum();
+                        let crit = !p.dead && !p.on_ground && p.fall_distance > 0.0 && !p.is_fall_flying;
+                        if p.is_sprinting {
+                            kb += 1.0;
+                            p.is_sprinting = false;
+                        }
                         if p.gamemode == 0 {
                             p.food_exhaustion = (p.food_exhaustion + 0.1).min(40.0);
                             let tool = &mut p.inventory.slots[held_idx];
@@ -7542,14 +7641,20 @@ fn process_event(
                                 ));
                             }
                         }
-                        (
-                            (p.yaw as f64).to_radians(),
-                            (1.0 + bonus + sharp + str_bonus - weak_pen).max(0.5),
-                            kb,
-                            loot,
-                        )
+                        let mut total_dmg = (1.0 + bonus + sharp + str_bonus - weak_pen).max(0.5);
+                        if crit {
+                            total_dmg *= 1.5;
+                        }
+                        ((p.yaw as f64).to_radians(), total_dmg, kb, loot, fire_asp, crit)
                     })
-                    .unwrap_or((0.0, 1.0, 0.0, 0));
+                    .unwrap_or((0.0, 1.0, 0.0, 0, 0, false));
+                if is_crit {
+                    let crit_pkt = encode_play_animate(target_eid, animate_action::CRITICAL_HIT);
+                    for (_, p) in sim.players.iter() {
+                        let _ = p.tx.send(crit_pkt.clone());
+                    }
+                }
+                let _ = fire_aspect;
                 let target_h = sim
                     .entities
                     .iter()
@@ -7659,6 +7764,11 @@ fn process_event(
                                     (p.profile.name.clone(), p.pos, wname)
                                 })
                                 .unwrap_or_else(|| ("a player".into(), Vec3::ZERO, None));
+                            if fire_aspect > 0 {
+                                if let Some(vp) = sim.players.get_mut(vh) {
+                                    vp.fire_ticks = vp.fire_ticks.max(fire_aspect * 80);
+                                }
+                            }
                             sim.damage_player_from(
                                 vh,
                                 attack_dmg,
@@ -8312,16 +8422,21 @@ fn process_event(
                 container_id,
                 button_id,
             } => {
+                let mut enchanted = false;
                 if let Some(p) = sim.players.get_mut(handle) {
                     if let Some(OpenMenu::Workstation(ref mut ws)) = p.open_menu {
                         if ws.container_id() == container_id {
                             let is_creative = p.gamemode == 1;
+                            let is_enchant = matches!(ws, WorkstationMenu::Enchanting { .. });
                             let out = ws.handle_button_click(
                                 &mut p.inventory,
                                 button_id,
                                 p.xp_level,
                                 is_creative,
                             );
+                            if is_enchant && out.xp_level_delta < 0 {
+                                enchanted = true;
+                            }
                             if out.xp_level_delta != 0 {
                                 p.xp_level = (p.xp_level + out.xp_level_delta).max(0);
                                 let _ = p.tx.send(encode_play_set_experience(
@@ -8338,6 +8453,11 @@ fn process_event(
                             }
                         }
                     }
+                }
+                if enchanted {
+                    sim.award_player_advancements(handle, |adv| {
+                        adv.check_enchanted_item().into_iter().collect()
+                    });
                 }
             }
             PlayExtraServerbound::RenameItem { name } => {
