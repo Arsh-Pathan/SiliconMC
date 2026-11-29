@@ -200,12 +200,14 @@ struct PlayerEntity {
     is_blocking: bool,
     shield_cooldown_ticks: i32,
     is_fall_flying: bool,
+    is_flying: bool,
     is_sneaking: bool,
     is_sprinting: bool,
     is_swimming: bool,
     air_ticks: i32,
     fire_ticks: i32,
     recipe_book_settings: RecipeBookSettingsWire,
+    bundle_selections: HashMap<i32, i32>,
     center_chunk: ChunkPos,
     loaded_chunks: HashSet<ChunkPos>,
     pending_chunks: HashSet<ChunkPos>,
@@ -599,6 +601,7 @@ struct SimState {
     players: Arena<PlayerEntity>,
     entities: Arena<WorldEntity>,
     entity_dims: HashMap<i32, DimensionId>,
+    command_minecarts: HashMap<i32, (String, bool)>,
     live_entities: LiveEntityManager,
     sleep_manager: SleepManager,
     dim_tickets: [ChunkTicketManager; 3],
@@ -644,6 +647,7 @@ impl SimState {
     fn remove_world_entity(&mut self, handle: Handle<WorldEntity>) -> Option<i32> {
         let removed = self.entities.remove(handle)?;
         self.entity_dims.remove(&removed.entity_id);
+        self.command_minecarts.remove(&removed.entity_id);
         self.live_entities.remove_entity(removed.entity_id);
         Some(removed.entity_id)
     }
@@ -1980,10 +1984,6 @@ impl SimState {
         })
     }
 
-    fn spawn_world_entity(&mut self, ent: WorldEntity) -> Handle<WorldEntity> {
-        self.spawn_world_entity_in(DimensionId::Overworld, ent)
-    }
-
     fn spawn_world_entity_in(
         &mut self,
         dim: DimensionId,
@@ -3300,35 +3300,47 @@ impl SimState {
             }
         }
 
-        // 7b. Natural mob spawning every 200 ticks when enabled
+        // 7b. Natural mob spawning every 200 ticks across all active dimensions when enabled
         if now > 0 && now % 200 == 0 && self.world.gamerules.do_mob_spawning() && !self.players.is_empty() {
-            let player_positions: Vec<Vec3> = self
-                .players
-                .iter()
-                .filter_map(|(_, p)| {
-                    if p.dimension == DimensionId::Overworld {
-                        Some(p.pos)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let existing: Vec<WorldEntity> = self.entities.iter().map(|(_, e)| e.clone()).collect();
             let is_night = (self.world.day_time.rem_euclid(24000)) >= 12542;
             let is_peaceful = self.world.difficulty == 0;
-            let planned = plan_natural_spawns(
-                &player_positions,
-                &existing,
-                is_night,
-                is_peaceful,
-                |x, y, z| self.world.biome_name_at(x, y, z),
-                |x, z| self.world.surface_y_in_loaded_chunk(x, z),
-                now,
-            );
-            for (mtype, spos) in planned.into_iter().take(4) {
-                let eid = self.alloc_entity_id();
-                if let Some(mob) = WorldEntity::spawn_mob(eid, &mtype, spos) {
-                    self.spawn_world_entity(mob);
+            for dim in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End] {
+                let player_positions: Vec<Vec3> = self
+                    .players
+                    .iter()
+                    .filter_map(|(_, p)| {
+                        if p.dimension == dim {
+                            Some(p.pos)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if player_positions.is_empty() {
+                    continue;
+                }
+                let existing: Vec<WorldEntity> = self
+                    .entities
+                    .iter()
+                    .filter(|(_, e)| self.entity_dim(e.entity_id) == dim)
+                    .map(|(_, e)| e.clone())
+                    .collect();
+                let spawn_hostiles = is_night || dim != DimensionId::Overworld;
+                let dim_seed = now ^ (dim_index(dim) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let planned = plan_natural_spawns(
+                    &player_positions,
+                    &existing,
+                    spawn_hostiles,
+                    is_peaceful,
+                    |x, y, z| self.world.biome_name_in(dim, x, y, z),
+                    |x, z| self.world.surface_y_in_loaded_chunk_in(dim, x, z),
+                    dim_seed,
+                );
+                for (mtype, spos) in planned.into_iter().take(4) {
+                    let eid = self.alloc_entity_id();
+                    if let Some(mob) = WorldEntity::spawn_mob(eid, &mtype, spos) {
+                        self.spawn_world_entity_in(dim, mob);
+                    }
                 }
             }
         }
@@ -5892,6 +5904,7 @@ async fn run_tick_loop(
         players: Arena::new(),
         entities: Arena::new(),
         entity_dims: HashMap::new(),
+        command_minecarts: HashMap::new(),
         live_entities: LiveEntityManager::new(),
         sleep_manager: SleepManager::new(),
         dim_tickets,
@@ -6386,12 +6399,14 @@ fn process_event(
                 is_blocking: false,
                 shield_cooldown_ticks: 0,
                 is_fall_flying: false,
+                is_flying: false,
                 is_sneaking: false,
                 is_sprinting: false,
                 is_swimming: false,
                 air_ticks: 300,
                 fire_ticks: 0,
                 recipe_book_settings: RecipeBookSettingsWire::default(),
+                bundle_selections: HashMap::new(),
                 center_chunk,
                 loaded_chunks,
                 pending_chunks,
@@ -8954,7 +8969,15 @@ fn process_event(
                     }
                 }
             }
-            PlayExtraServerbound::PlayerAbilities { .. } => {}
+            PlayExtraServerbound::PlayerAbilities { flags } => {
+                if let Some(p) = sim.players.get_mut(handle) {
+                    let can_fly = p.gamemode == 1 || p.gamemode == 3;
+                    p.is_flying = can_fly && (flags & 0x02) != 0;
+                    if p.is_flying {
+                        p.fall_distance = 0.0;
+                    }
+                }
+            }
         },
 
         TickEvent::Extra2Packet { handle, packet } => match packet {
@@ -9289,7 +9312,18 @@ fn process_event(
                     }
                 }
             }
-            PlayExtra4Serverbound::BundleItemSelected { .. } => {}
+            PlayExtra4Serverbound::BundleItemSelected {
+                slot_id,
+                selected_item_index,
+            } => {
+                if let Some(p) = sim.players.get_mut(handle) {
+                    if selected_item_index < 0 {
+                        p.bundle_selections.remove(&slot_id);
+                    } else {
+                        p.bundle_selections.insert(slot_id, selected_item_index);
+                    }
+                }
+            }
             PlayExtra4Serverbound::BlockEntityTagQuery { transaction_id, pos } => {
                 let pdim = sim
                     .players
@@ -9486,7 +9520,29 @@ fn process_event(
                     }
                 }
             }
-            PlayExtra5Serverbound::SetCommandMinecart { .. } => {}
+            PlayExtra5Serverbound::SetCommandMinecart {
+                entity_id,
+                command,
+                track_output,
+            } => {
+                let allowed = sim
+                    .players
+                    .get(handle)
+                    .map(|p| p.gamemode == 1 || sim.admin.is_op(&p.profile.name))
+                    .unwrap_or(false);
+                if allowed && sim.entities.iter().any(|(_, e)| e.entity_id == entity_id) {
+                    sim.command_minecarts
+                        .insert(entity_id, (command.clone(), track_output));
+                    if let Some(p) = sim.players.get(handle) {
+                        if let Ok(pkt) = encode_play_system_chat(
+                            &format!("Command set: {command}"),
+                            false,
+                        ) {
+                            let _ = p.tx.send(pkt);
+                        }
+                    }
+                }
+            }
             PlayExtra5Serverbound::SetStructureBlock {
                 pos,
                 name,
@@ -9536,8 +9592,52 @@ fn process_event(
             PlayExtra6Serverbound::CustomPayload { .. }
             | PlayExtra6Serverbound::CustomClickAction { .. }
             | PlayExtra6Serverbound::DebugSubscriptionRequest { .. }
-            | PlayExtra6Serverbound::ChatSessionUpdate { .. }
-            | PlayExtra6Serverbound::TestInstanceBlockAction { .. } => {}
+            | PlayExtra6Serverbound::ChatSessionUpdate { .. } => {}
+            PlayExtra6Serverbound::TestInstanceBlockAction {
+                pos,
+                action,
+                test,
+                size_x,
+                size_y,
+                size_z,
+                rotation,
+                ignore_entities,
+                status,
+                error_message,
+            } => {
+                let allowed = sim
+                    .players
+                    .get(handle)
+                    .map(|p| p.gamemode == 1 || sim.admin.is_op(&p.profile.name))
+                    .unwrap_or(false);
+                if allowed {
+                    let pdim = sim
+                        .players
+                        .get(handle)
+                        .map(|p| p.dimension)
+                        .unwrap_or(DimensionId::Overworld);
+                    if let Some(be) = sim.world.ensure_block_entity_in(pdim, pos) {
+                        let mut c = NbtCompound::new();
+                        if let Some(t) = test {
+                            c.insert("test", NbtTag::String(t));
+                        }
+                        c.insert("action", NbtTag::Int(action));
+                        c.insert("sizeX", NbtTag::Int(size_x));
+                        c.insert("sizeY", NbtTag::Int(size_y));
+                        c.insert("sizeZ", NbtTag::Int(size_z));
+                        c.insert("rotation", NbtTag::Int(rotation));
+                        c.insert("ignore_entities", NbtTag::Byte(if ignore_entities { 1 } else { 0 }));
+                        c.insert("status", NbtTag::Int(status));
+                        if let Some(err) = error_message {
+                            c.insert("error_message", err);
+                        }
+                        be.kind = BlockEntityKind::Raw {
+                            id: "minecraft:test_instance_block".into(),
+                            nbt: c,
+                        };
+                    }
+                }
+            }
             PlayExtra6Serverbound::SetTestBlock { pos, mode, message } => {
                 let allowed = sim
                     .players

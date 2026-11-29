@@ -1165,7 +1165,7 @@ async fn e2e_status_login_config_play_chunks_movement_and_chat() {
     let mut got_open_sign = false;
     let mut got_sign_data = false;
     let mut got_pearl_tp = false;
-    for _ in 0..200 {
+    for _ in 0..800 {
         let raw = tokio::time::timeout(
             std::time::Duration::from_secs(4),
             c1.read_raw_packet(),

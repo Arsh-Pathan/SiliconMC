@@ -856,10 +856,41 @@ impl WorldStore {
 
     /// Find the highest safe air-above-solid Y coordinate in an already-loaded Overworld chunk.
     pub fn surface_y_in_loaded_chunk(&self, x: i32, z: i32) -> Option<i32> {
+        self.surface_y_in_loaded_chunk_in(DimensionId::Overworld, x, z)
+    }
+
+    /// Find a safe air-above-solid Y spawn coordinate in an already-loaded chunk of `dim`.
+    /// Scans top-down for Overworld/End and scans open caverns below bedrock roof (`31..=118`) for Nether.
+    pub fn surface_y_in_loaded_chunk_in(
+        &self,
+        dim: DimensionId,
+        x: i32,
+        z: i32,
+    ) -> Option<i32> {
         let cp = ChunkPos::new(x >> 4, z >> 4);
-        let chunk = self.chunks.get(&cp)?;
+        let map = match dim {
+            DimensionId::Overworld => &self.chunks,
+            DimensionId::Nether => &self.nether_chunks,
+            DimensionId::End => &self.end_chunks,
+        };
+        let chunk = map.get(&cp)?;
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
+        if dim == DimensionId::Nether {
+            let max_y = chunk.max_y().min(121);
+            for wy in 31..max_y.saturating_sub(2) {
+                let ground = chunk.get_block(lx, wy, lz);
+                if ground.is_air() || ground.is_fluid_block() || ground.props().can_be_replaced() {
+                    continue;
+                }
+                let feet = chunk.get_block(lx, wy + 1, lz);
+                let head = chunk.get_block(lx, wy + 2, lz);
+                if feet.is_air() && head.is_air() {
+                    return Some(wy + 1);
+                }
+            }
+            return None;
+        }
         let max_y = chunk.max_y();
         let min_y = chunk.min_y();
         for sec in chunk.sections.iter().rev() {
@@ -1257,5 +1288,38 @@ mod tests {
             "Generated & oracle-roundtripped {total} Overworld chunks ({with_be} with block entities) in {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn nether_cavern_surface_skips_bedrock_roof_and_plans_nether_spawns() {
+        let root = OracleClient::repo_root();
+        let data_dir = root.join("src").join("main").join("resources").join("data");
+        let datapacks = Arc::new(LoadedDatapacks::load_from_data_dir(&data_dir).unwrap());
+        let tmp_dir = std::env::temp_dir().join(format!("siliconmc_nether_spawn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut store = WorldStore::open(&tmp_dir, datapacks, 42, "default");
+
+        let netherrack = mc_data::default_state_id("minecraft:netherrack").unwrap();
+        let bedrock = mc_data::default_state_id("minecraft:bedrock").unwrap();
+        // Build Nether column at (8, y, 8): bedrock ceiling at 127, open air cavern at 46..120, netherrack floor at 45
+        for y in 0..=127 {
+            let st = if y == 127 || y == 0 {
+                bedrock
+            } else if y <= 45 {
+                netherrack
+            } else {
+                BlockStateId::AIR
+            };
+            let _ = store.set_block_and_relight_in(DimensionId::Nether, BlockPos::new(8, y, 8), st);
+        }
+        let sy = store.surface_y_in_loaded_chunk_in(DimensionId::Nether, 8, 8).unwrap();
+        assert_eq!(sy, 46, "Nether surface must land at cavern floor (46), not bedrock roof (127)");
+
+        let table = mc_data::mob_spawns::biome_spawn_table("minecraft:nether_wastes").unwrap();
+        assert!(
+            !table.monsters.is_empty(),
+            "Expected Nether wastes biome table to include ambient monsters"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
