@@ -448,6 +448,17 @@ pub fn propagate_neighbor_updates<W: BlockWorld>(
     current_tick: u64,
     seeds: &[BlockPos],
 ) -> Vec<(BlockPos, BlockStateId)> {
+    propagate_neighbor_updates_ex(world, scheduler, current_tick, seeds, false)
+}
+
+/// Dimension-aware variant of [`propagate_neighbor_updates`], using faster Nether fluid delays when `is_nether`.
+pub fn propagate_neighbor_updates_ex<W: BlockWorld>(
+    world: &mut W,
+    scheduler: &mut TickScheduler,
+    current_tick: u64,
+    seeds: &[BlockPos],
+    is_nether: bool,
+) -> Vec<(BlockPos, BlockStateId)> {
     let mut queue: VecDeque<BlockPos> = VecDeque::new();
     let mut queued: HashSet<BlockPos> = HashSet::new();
     let mut changed: Vec<(BlockPos, BlockStateId)> = Vec::new();
@@ -636,7 +647,7 @@ pub fn propagate_neighbor_updates<W: BlockWorld>(
             KIND_WATER | KIND_LAVA => {
                 scheduler.schedule(
                     current_tick,
-                    fluid_tick_delay(beh.kind, false),
+                    fluid_tick_delay(beh.kind, is_nether),
                     0,
                     pos,
                     ScheduledTickKind::FluidTick,
@@ -731,6 +742,17 @@ pub fn execute_scheduled_tick<W: BlockWorld>(
     current_tick: u64,
     tick: ScheduledTick,
 ) -> (Vec<(BlockPos, BlockStateId)>, Option<(BlockPos, BlockStateId)>) {
+    execute_scheduled_tick_ex(world, scheduler, current_tick, tick, false)
+}
+
+/// Dimension-aware variant of [`execute_scheduled_tick`] that applies Nether fluid timing and reach when `is_nether`.
+pub fn execute_scheduled_tick_ex<W: BlockWorld>(
+    world: &mut W,
+    scheduler: &mut TickScheduler,
+    current_tick: u64,
+    tick: ScheduledTick,
+    is_nether: bool,
+) -> (Vec<(BlockPos, BlockStateId)>, Option<(BlockPos, BlockStateId)>) {
     let st = world.get_block_state(tick.pos);
     let beh = block_behavior(st.0);
     let mut changed = Vec::new();
@@ -743,11 +765,12 @@ pub fn execute_scheduled_tick<W: BlockWorld>(
                     let ns = BlockStateId(new_id);
                     world.set_block_state(tick.pos, ns);
                     changed.push((tick.pos, ns));
-                    changed.extend(propagate_neighbor_updates(
+                    changed.extend(propagate_neighbor_updates_ex(
                         world,
                         scheduler,
                         current_tick,
                         &[tick.pos],
+                        is_nether,
                     ));
                 }
             }
@@ -758,11 +781,12 @@ pub fn execute_scheduled_tick<W: BlockWorld>(
                     let ns = BlockStateId(new_id);
                     world.set_block_state(tick.pos, ns);
                     changed.push((tick.pos, ns));
-                    changed.extend(propagate_neighbor_updates(
+                    changed.extend(propagate_neighbor_updates_ex(
                         world,
                         scheduler,
                         current_tick,
                         &[tick.pos],
+                        is_nether,
                     ));
                 }
             }
@@ -781,11 +805,12 @@ pub fn execute_scheduled_tick<W: BlockWorld>(
                         let ns = BlockStateId(new_id);
                         world.set_block_state(tick.pos, ns);
                         changed.push((tick.pos, ns));
-                        changed.extend(propagate_neighbor_updates(
+                        changed.extend(propagate_neighbor_updates_ex(
                             world,
                             scheduler,
                             current_tick,
                             &[tick.pos],
+                            is_nether,
                         ));
                     }
                 }
@@ -803,11 +828,12 @@ pub fn execute_scheduled_tick<W: BlockWorld>(
                         let ns = BlockStateId(new_id);
                         world.set_block_state(tick.pos, ns);
                         changed.push((tick.pos, ns));
-                        changed.extend(propagate_neighbor_updates(
+                        changed.extend(propagate_neighbor_updates_ex(
                             world,
                             scheduler,
                             current_tick,
                             &[tick.pos],
+                            is_nether,
                         ));
                     }
                 }
@@ -822,11 +848,12 @@ pub fn execute_scheduled_tick<W: BlockWorld>(
                         let ns = BlockStateId(new_id);
                         world.set_block_state(tick.pos, ns);
                         changed.push((tick.pos, ns));
-                        changed.extend(propagate_neighbor_updates(
+                        changed.extend(propagate_neighbor_updates_ex(
                             world,
                             scheduler,
                             current_tick,
                             &[tick.pos],
+                            is_nether,
                         ));
                     }
                 }
@@ -845,11 +872,12 @@ pub fn execute_scheduled_tick<W: BlockWorld>(
                         tick.pos,
                         ScheduledTickKind::ObserverPulseEnd,
                     );
-                    changed.extend(propagate_neighbor_updates(
+                    changed.extend(propagate_neighbor_updates_ex(
                         world,
                         scheduler,
                         current_tick,
                         &[tick.pos],
+                        is_nether,
                     ));
                 }
             }
@@ -860,11 +888,12 @@ pub fn execute_scheduled_tick<W: BlockWorld>(
                     let ns = BlockStateId(new_id);
                     world.set_block_state(tick.pos, ns);
                     changed.push((tick.pos, ns));
-                    changed.extend(propagate_neighbor_updates(
+                    changed.extend(propagate_neighbor_updates_ex(
                         world,
                         scheduler,
                         current_tick,
                         &[tick.pos],
+                        is_nether,
                     ));
                 }
             }
@@ -879,25 +908,27 @@ pub fn execute_scheduled_tick<W: BlockWorld>(
                     world.set_block_state(tick.pos, BlockStateId::AIR);
                     changed.push((tick.pos, BlockStateId::AIR));
                     falling = Some((tick.pos, st));
-                    changed.extend(propagate_neighbor_updates(
+                    changed.extend(propagate_neighbor_updates_ex(
                         world,
                         scheduler,
                         current_tick,
                         &[tick.pos],
+                        is_nether,
                     ));
                 }
             }
         }
         ScheduledTickKind::BlockTick => {
-            changed.extend(propagate_neighbor_updates(
+            changed.extend(propagate_neighbor_updates_ex(
                 world,
                 scheduler,
                 current_tick,
                 &[tick.pos],
+                is_nether,
             ));
         }
         ScheduledTickKind::FluidTick => {
-            changed.extend(tick_fluid(world, scheduler, current_tick, tick.pos, false));
+            changed.extend(tick_fluid(world, scheduler, current_tick, tick.pos, is_nether));
         }
     }
 
@@ -1165,5 +1196,40 @@ mod tests {
         let torch = default_state_id("minecraft:torch").unwrap().0;
         let wtorch = resolve_placement(torch, 5, 0.5, 0.0, 0.0, BlockStateId::STONE.0);
         assert_eq!(BlockStateId(wtorch.primary_state).block_name(), "minecraft:wall_torch");
+    }
+
+    #[test]
+    fn nether_lava_flows_faster_via_ex() {
+        let lava_src = BlockStateId(mc_data::block_behaviors::LAVA_STATES[0]);
+        let mut ow = MapWorld::new();
+        let mut nw = MapWorld::new();
+        for x in -1..=5 {
+            for z in -1..=1 {
+                ow.set_block_state(BlockPos::new(x, 0, z), BlockStateId::STONE);
+                nw.set_block_state(BlockPos::new(x, 0, z), BlockStateId::STONE);
+            }
+        }
+        ow.set_block_state(BlockPos::new(0, 1, 0), lava_src);
+        nw.set_block_state(BlockPos::new(0, 1, 0), lava_src);
+        let mut os = TickScheduler::new();
+        let mut ns = TickScheduler::new();
+        propagate_neighbor_updates_ex(&mut ow, &mut os, 0, &[BlockPos::new(0, 1, 0)], false);
+        propagate_neighbor_updates_ex(&mut nw, &mut ns, 0, &[BlockPos::new(0, 1, 0)], true);
+        for t in 1..=10 {
+            for due in os.drain_due(t) {
+                execute_scheduled_tick_ex(&mut ow, &mut os, t, due, false);
+            }
+            for due in ns.drain_due(t) {
+                execute_scheduled_tick_ex(&mut nw, &mut ns, t, due, true);
+            }
+        }
+        assert!(
+            nw.get_block_state(BlockPos::new(1, 1, 0)).block_name() == "minecraft:lava",
+            "Nether lava must flow after 10 ticks"
+        );
+        assert!(
+            ow.get_block_state(BlockPos::new(1, 1, 0)).is_air(),
+            "Overworld lava must not yet have flowed at tick 10 (delay 30)"
+        );
     }
 }

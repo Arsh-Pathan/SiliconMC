@@ -100,9 +100,9 @@ use mc_world::{
     WitherAction, WitherBossState, WorldEntity, apply_container_click, build_end_spawn_platform,
     build_end_spike_blocks, build_exit_portal_blocks, compute_and_apply_explosion,
     compute_end_spikes, compute_entity_explosion_knockback, create_nether_portal_frame,
-    dispense_from_slots, dispenser_facing, execute_scheduled_tick, facing_offset,
+    dispense_from_slots, dispenser_facing, execute_scheduled_tick_ex, facing_offset,
     find_nearby_nether_portal, fluid::schedule_adjacent_fluids, interact_block, is_container_block,
-    item_damage, item_potion_id, lookup_music_disc, propagate_neighbor_updates,
+    item_damage, item_potion_id, lookup_music_disc, propagate_neighbor_updates_ex,
     run_chunk_random_ticks, scale_portal_coords, set_item_damage, shulker_box_may_place,
     trigger_pressure_plate, try_detect_wither_pattern, try_ignite_nether_portal,
 };
@@ -2279,7 +2279,13 @@ impl SimState {
                 }
                 let (changes, falling) = {
                     let mut dw = self.world.as_dim_world(dim);
-                    execute_scheduled_tick(&mut dw, &mut self.dim_schedulers[idx], now, tick)
+                    execute_scheduled_tick_ex(
+                        &mut dw,
+                        &mut self.dim_schedulers[idx],
+                        now,
+                        tick,
+                        dim == DimensionId::Nether,
+                    )
                 };
                 all_block_changes.extend(changes);
                 if let Some(fb) = falling {
@@ -2475,11 +2481,12 @@ impl SimState {
                 }
                 {
                     let mut dw = self.world.as_dim_world(dim);
-                    placed_changes.extend(propagate_neighbor_updates(
+                    placed_changes.extend(propagate_neighbor_updates_ex(
                         &mut dw,
                         &mut self.dim_schedulers[dim_index(dim)],
                         now,
                         &seeds,
+                        dim == DimensionId::Nether,
                     ));
                 }
                 self.broadcast_block_changes_in(dim, &placed_changes);
@@ -3141,136 +3148,154 @@ impl SimState {
             }
         }
 
-        // Step live mob AI for all loaded entities
-        let survival_player_targets: Vec<(i32, Vec3)> = self
-            .players
-            .iter()
-            .filter_map(|(_, p)| {
-                if !p.dead && p.gamemode == 0 && p.dimension == DimensionId::Overworld {
-                    Some((p.entity_id, p.pos))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        // Step live mob AI per dimension (Overworld, Nether, End)
         let is_daytime = (self.world.day_time.rem_euclid(24000)) < 12542 && !self.world.raining;
-        let entity_handles: Vec<Handle<WorldEntity>> = self.entities.iter().map(|(h, _)| h).collect();
-        let mut entity_buf: Vec<WorldEntity> = entity_handles
-            .iter()
-            .filter_map(|&h| self.entities.get(h).cloned())
-            .collect();
-        let world_ref = &self.world;
-        let ai_out = self.live_entities.step_all_mobs(
-            &mut entity_buf,
-            &survival_player_targets,
-            is_daytime,
-            |pos| {
-                world_ref.is_sky_exposed(BlockPos::new(
-                    pos.x.floor() as i32,
-                    (pos.y + 1.0).floor() as i32,
-                    pos.z.floor() as i32,
-                ))
-            },
-            now,
-        );
-        for (h, updated) in entity_handles.into_iter().zip(entity_buf.into_iter()) {
-            if let Some(slot) = self.entities.get_mut(h) {
-                *slot = updated;
-            }
-        }
-
-        for (target_eid, dmg) in ai_out.melee_attacks {
-            let ph_opt = self
-                .players
-                .iter()
-                .find_map(|(h, p)| if p.entity_id == target_eid { Some(h) } else { None });
-            if let Some(ph) = ph_opt {
-                self.damage_player(ph, dmg, "was slain by a mob");
-            }
-        }
-        for (shooter_eid, origin, target) in ai_out.arrows_to_spawn {
-            let sdim = self.entity_dim(shooter_eid);
-            let dx = target.x - origin.x;
-            let dy = target.y - origin.y;
-            let dz = target.z - origin.z;
-            let hdist = (dx * dx + dz * dz).sqrt().max(0.001);
-            let yaw = (-dx).atan2(dz).to_degrees() as f32;
-            let pitch = (-dy.atan2(hdist)).to_degrees() as f32;
-            let eid = self.alloc_entity_id();
-            if let Some(arrow) = WorldEntity::spawn_projectile(
-                eid,
-                "minecraft:arrow",
-                shooter_eid,
-                origin,
-                yaw,
-                pitch,
-                1.6,
-                4.0,
-            ) {
-                self.spawn_world_entity_in(sdim, arrow);
-            }
-        }
-        for (creeper_eid, pos, power) in ai_out.creeper_explosions {
-            let cdim = self.entity_dim(creeper_eid);
-            let ch_opt = self
+        for dim in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End] {
+            let entity_handles: Vec<Handle<WorldEntity>> = self
                 .entities
                 .iter()
-                .find_map(|(h, e)| if e.entity_id == creeper_eid { Some(h) } else { None });
-            if let Some(ch) = ch_opt {
-                self.remove_world_entity(ch);
-                let rm = encode_play_remove_entities(&[creeper_eid]);
-                for (_, p) in self.players.iter() {
-                    if p.dimension == cdim {
-                        let _ = p.tx.send(rm.clone());
+                .filter_map(|(h, e)| {
+                    if self.entity_dim(e.entity_id) == dim {
+                        Some(h)
+                    } else {
+                        None
                     }
-                }
-            }
-            let grief = self.world.gamerules.mob_griefing();
-            if grief {
-                self.trigger_explosion_in(cdim, pos, power, false);
-            }
-        }
-        for (mob_eid, dmg) in ai_out.sun_burn_mobs {
-            let mdim = self.entity_dim(mob_eid);
-            if mdim != DimensionId::Overworld {
+                })
+                .collect();
+            if entity_handles.is_empty() {
                 continue;
             }
-            let mh_opt = self
-                .entities
+            let survival_player_targets: Vec<(i32, Vec3)> = self
+                .players
                 .iter()
-                .find_map(|(h, e)| if e.entity_id == mob_eid { Some(h) } else { None });
-            if let Some(mh) = mh_opt {
-                let mut died = false;
-                if let Some(ent) = self.entities.get_mut(mh) {
-                    if let EntityKind::Mob { ref mut health, .. } = ent.kind {
-                        *health = (*health - dmg).max(0.0);
-                        died = *health <= 0.0;
+                .filter_map(|(_, p)| {
+                    if !p.dead && p.gamemode == 0 && p.dimension == dim {
+                        Some((p.entity_id, p.pos))
+                    } else {
+                        None
                     }
+                })
+                .collect();
+            let mut entity_buf: Vec<WorldEntity> = entity_handles
+                .iter()
+                .filter_map(|&h| self.entities.get(h).cloned())
+                .collect();
+            let ai_out = {
+                let world_ref = &self.world;
+                let check_sun = dim == DimensionId::Overworld && is_daytime;
+                self.live_entities.step_all_mobs(
+                    &mut entity_buf,
+                    &survival_player_targets,
+                    check_sun,
+                    |pos| {
+                        dim == DimensionId::Overworld
+                            && world_ref.is_sky_exposed(BlockPos::new(
+                                pos.x.floor() as i32,
+                                (pos.y + 1.0).floor() as i32,
+                                pos.z.floor() as i32,
+                            ))
+                    },
+                    now,
+                )
+            };
+            for (h, updated) in entity_handles.into_iter().zip(entity_buf.into_iter()) {
+                if let Some(slot) = self.entities.get_mut(h) {
+                    *slot = updated;
                 }
-                if died {
-                    self.remove_world_entity(mh);
-                    let rm = encode_play_remove_entities(&[mob_eid]);
+            }
+
+            for (target_eid, dmg) in ai_out.melee_attacks {
+                let ph_opt = self.players.iter().find_map(|(h, p)| {
+                    if p.entity_id == target_eid && p.dimension == dim {
+                        Some(h)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(ph) = ph_opt {
+                    self.damage_player(ph, dmg, "was slain by a mob");
+                }
+            }
+            for (shooter_eid, origin, target) in ai_out.arrows_to_spawn {
+                let dx = target.x - origin.x;
+                let dy = target.y - origin.y;
+                let dz = target.z - origin.z;
+                let hdist = (dx * dx + dz * dz).sqrt().max(0.001);
+                let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                let pitch = (-dy.atan2(hdist)).to_degrees() as f32;
+                let eid = self.alloc_entity_id();
+                if let Some(arrow) = WorldEntity::spawn_projectile(
+                    eid,
+                    "minecraft:arrow",
+                    shooter_eid,
+                    origin,
+                    yaw,
+                    pitch,
+                    1.6,
+                    4.0,
+                ) {
+                    self.spawn_world_entity_in(dim, arrow);
+                }
+            }
+            for (creeper_eid, pos, power) in ai_out.creeper_explosions {
+                let ch_opt = self
+                    .entities
+                    .iter()
+                    .find_map(|(h, e)| if e.entity_id == creeper_eid { Some(h) } else { None });
+                if let Some(ch) = ch_opt {
+                    self.remove_world_entity(ch);
+                    let rm = encode_play_remove_entities(&[creeper_eid]);
                     for (_, p) in self.players.iter() {
-                        if p.dimension == mdim {
+                        if p.dimension == dim {
                             let _ = p.tx.send(rm.clone());
                         }
                     }
                 }
+                let grief = self.world.gamerules.mob_griefing();
+                if grief {
+                    self.trigger_explosion_in(dim, pos, power, false);
+                }
             }
-        }
-        for (baby_type, pos) in ai_out.babies_to_spawn {
-            let eid = self.alloc_entity_id();
-            if let Some(baby) = WorldEntity::spawn_mob(eid, &baby_type, pos) {
-                self.live_entities.ensure_mob_ai(eid, &baby_type, now).is_baby = true;
-                self.spawn_world_entity(baby);
+            for (mob_eid, dmg) in ai_out.sun_burn_mobs {
+                if dim != DimensionId::Overworld {
+                    continue;
+                }
+                let mh_opt = self
+                    .entities
+                    .iter()
+                    .find_map(|(h, e)| if e.entity_id == mob_eid { Some(h) } else { None });
+                if let Some(mh) = mh_opt {
+                    let mut died = false;
+                    if let Some(ent) = self.entities.get_mut(mh) {
+                        if let EntityKind::Mob { ref mut health, .. } = ent.kind {
+                            *health = (*health - dmg).max(0.0);
+                            died = *health <= 0.0;
+                        }
+                    }
+                    if died {
+                        self.remove_world_entity(mh);
+                        let rm = encode_play_remove_entities(&[mob_eid]);
+                        for (_, p) in self.players.iter() {
+                            if p.dimension == dim {
+                                let _ = p.tx.send(rm.clone());
+                            }
+                        }
+                    }
+                }
             }
-        }
-        for (mob_eid, new_pos) in ai_out.teleported_mobs {
-            let mdim = self.entity_dim(mob_eid);
-            let sp = encode_play_entity_position_sync(mob_eid, new_pos, 0.0, 0.0, true);
-            for (_, p) in self.players.iter() {
-                if p.dimension == mdim {
-                    let _ = p.tx.send(sp.clone());
+            for (baby_type, pos) in ai_out.babies_to_spawn {
+                let eid = self.alloc_entity_id();
+                if let Some(baby) = WorldEntity::spawn_mob(eid, &baby_type, pos) {
+                    self.live_entities.ensure_mob_ai(eid, &baby_type, now).is_baby = true;
+                    self.spawn_world_entity_in(dim, baby);
+                }
+            }
+            for (mob_eid, new_pos) in ai_out.teleported_mobs {
+                let sp = encode_play_entity_position_sync(mob_eid, new_pos, 0.0, 0.0, true);
+                for (_, p) in self.players.iter() {
+                    if p.dimension == dim {
+                        let _ = p.tx.send(sp.clone());
+                    }
                 }
             }
         }
@@ -4254,11 +4279,12 @@ impl SimState {
                     let mut ch = vec![(bpos, state)];
                     {
                         let mut dw = self.world.as_dim_world(dim);
-                        ch.extend(propagate_neighbor_updates(
+                        ch.extend(propagate_neighbor_updates_ex(
                             &mut dw,
                             &mut self.dim_schedulers[dim_index(dim)],
                             now,
                             &[bpos],
+                            dim == DimensionId::Nether,
                         ));
                     }
                     self.broadcast_block_changes_in(dim, &ch);
@@ -4269,11 +4295,12 @@ impl SimState {
                     let mut ch = vec![(bpos, BlockStateId::AIR)];
                     {
                         let mut dw = self.world.as_dim_world(dim);
-                        ch.extend(propagate_neighbor_updates(
+                        ch.extend(propagate_neighbor_updates_ex(
                             &mut dw,
                             &mut self.dim_schedulers[dim_index(dim)],
                             now,
                             &[bpos],
+                            dim == DimensionId::Nether,
                         ));
                     }
                     self.broadcast_block_changes_in(dim, &ch);
@@ -4783,6 +4810,11 @@ impl SimState {
     }
 
     fn handle_respawn(&mut self, handle: PlayerHandle) {
+        let old_dim = self
+            .players
+            .get(handle)
+            .map(|p| p.dimension)
+            .unwrap_or(DimensionId::Overworld);
         let spawn_pos = self
             .players
             .get(handle)
@@ -4853,6 +4885,102 @@ impl SimState {
                 &p.inventory.carried,
             ));
             stream_chunks_for_player(p, &mut self.dim_tickets);
+        }
+        self.sync_player_dim_transition(handle, old_dim, DimensionId::Overworld);
+    }
+
+    fn sync_player_dim_transition(
+        &self,
+        handle: PlayerHandle,
+        old_dim: DimensionId,
+        new_dim: DimensionId,
+    ) {
+        let Some(p) = self.players.get(handle) else {
+            return;
+        };
+        let p_eid = p.entity_id;
+        let p_tx = p.tx.clone();
+        let spawn_pkt = encode_play_add_entity(
+            p_eid,
+            p.profile.uuid,
+            ENTITY_TYPE_PLAYER_ID,
+            p.pos,
+            Vec3::ZERO,
+            p.pitch,
+            p.yaw,
+            p.yaw,
+            0,
+        );
+        let equip_pkt = encode_play_set_equipment(p_eid, &Self::player_equipment_pairs(p)).ok();
+        let flags_pkt = encode_play_set_entity_data(
+            p_eid,
+            &[EntityDataValue::Byte(0, Self::player_flags_byte(p))],
+        );
+        let rm_pkt = if old_dim != new_dim {
+            Some(encode_play_remove_entities(&[p_eid]))
+        } else {
+            None
+        };
+
+        for (other_h, other) in self.players.iter() {
+            if other_h == handle {
+                continue;
+            }
+            if other.dimension == new_dim {
+                let _ = other.tx.send(spawn_pkt.clone());
+                if let Some(ref ep) = equip_pkt {
+                    let _ = other.tx.send(ep.clone());
+                }
+                let _ = other.tx.send(flags_pkt.clone());
+
+                let _ = p_tx.send(encode_play_add_entity(
+                    other.entity_id,
+                    other.profile.uuid,
+                    ENTITY_TYPE_PLAYER_ID,
+                    other.pos,
+                    Vec3::ZERO,
+                    other.pitch,
+                    other.yaw,
+                    other.yaw,
+                    0,
+                ));
+                if let Ok(ep) =
+                    encode_play_set_equipment(other.entity_id, &Self::player_equipment_pairs(other))
+                {
+                    let _ = p_tx.send(ep);
+                }
+                let _ = p_tx.send(encode_play_set_entity_data(
+                    other.entity_id,
+                    &[EntityDataValue::Byte(0, Self::player_flags_byte(other))],
+                ));
+            } else if let Some(ref rm) = rm_pkt {
+                if other.dimension == old_dim {
+                    let _ = other.tx.send(rm.clone());
+                }
+            }
+        }
+
+        for (_, ent) in self.entities.iter() {
+            if self.entity_dim(ent.entity_id) != new_dim {
+                continue;
+            }
+            let _ = p_tx.send(encode_play_add_entity(
+                ent.entity_id,
+                ent.uuid,
+                ent.entity_type_id,
+                ent.pos,
+                ent.vel,
+                ent.pitch,
+                ent.yaw,
+                ent.yaw,
+                ent.add_entity_data_field(),
+            ));
+            if let EntityKind::Item { ref stack, .. } = ent.kind {
+                let _ = p_tx.send(encode_play_set_entity_data(
+                    ent.entity_id,
+                    &[EntityDataValue::ItemStack(8, stack.clone())],
+                ));
+            }
         }
     }
 
@@ -4945,7 +5073,6 @@ impl SimState {
         let dragon_uuid = self.dragon_boss_uuid;
 
         let mut init_target_chunks: Vec<ChunkPos> = Vec::new();
-        let mut switched_tx: Option<mpsc::UnboundedSender<Vec<u8>>> = None;
         if let Some(p) = self.players.get_mut(handle) {
             for &old_cp in &p.loaded_chunks {
                 self.dim_tickets[dim_index(old_dim)].remove_player_ticket(old_cp);
@@ -4956,6 +5083,7 @@ impl SimState {
             p.dimension = target;
             p.pos = dest_vec;
             p.fall_distance = 0.0;
+            p.portal_cooldown = p.portal_cooldown.max(80);
             p.center_chunk = center;
             p.loaded_chunks.clear();
             p.pending_chunks.clear();
@@ -4970,7 +5098,7 @@ impl SimState {
                 is_debug: false,
                 is_flat: false,
                 last_death_location: p.last_death.clone(),
-                portal_cooldown: 0,
+                portal_cooldown: p.portal_cooldown as i32,
                 sea_level: target.sea_level(),
                 data_to_keep: 3, // KEEP_ALL_DATA
             };
@@ -5030,7 +5158,6 @@ impl SimState {
             ));
             let pname = p.profile.name.clone();
             let p_tx = p.tx.clone();
-            switched_tx = Some(p_tx.clone());
             let awarded = p.advancements.check_dimension_entered(target.name());
             if !awarded.is_empty() {
                 self.announce_advancements(&pname, awarded);
@@ -5042,30 +5169,7 @@ impl SimState {
         if !init_target_chunks.is_empty() {
             self.load_entities_for_chunks_in(target, &init_target_chunks);
         }
-        if let Some(p_tx) = switched_tx {
-            for (_, ent) in self.entities.iter() {
-                if self.entity_dim(ent.entity_id) != target {
-                    continue;
-                }
-                let _ = p_tx.send(encode_play_add_entity(
-                    ent.entity_id,
-                    ent.uuid,
-                    ent.entity_type_id,
-                    ent.pos,
-                    ent.vel,
-                    ent.pitch,
-                    ent.yaw,
-                    ent.yaw,
-                    ent.add_entity_data_field(),
-                ));
-                if let EntityKind::Item { ref stack, .. } = ent.kind {
-                    let _ = p_tx.send(encode_play_set_entity_data(
-                        ent.entity_id,
-                        &[EntityDataValue::ItemStack(8, stack.clone())],
-                    ));
-                }
-            }
-        }
+        self.sync_player_dim_transition(handle, old_dim, target);
     }
 
     fn kick_player_by_name(&mut self, name: &str, reason: &str) -> bool {
@@ -6130,12 +6234,13 @@ fn process_event(
                 0,
             ));
 
-            let mut existing_profiles: Vec<(GameProfile, i32, i32, Vec3, f32, f32, Vec<(EquipmentSlot, ItemStack)>)> = Vec::new();
+            let mut existing_profiles: Vec<(GameProfile, i32, i32, DimensionId, Vec3, f32, f32, Vec<(EquipmentSlot, ItemStack)>)> = Vec::new();
             for (_, other) in sim.players.iter() {
                 existing_profiles.push((
                     other.profile.clone(),
                     other.entity_id,
                     other.gamemode,
+                    other.dimension,
                     other.pos,
                     other.yaw,
                     other.pitch,
@@ -6166,22 +6271,27 @@ fn process_event(
             let new_equip_pkt = encode_play_set_equipment(entity_id, &new_equip_pairs).ok();
             for (_, other) in sim.players.iter() {
                 let _ = other.tx.send(new_info_pkt.clone());
-                let _ = other.tx.send(spawn_new_entity_pkt.clone());
-                if let Some(ref epkt) = new_equip_pkt {
-                    let _ = other.tx.send(epkt.clone());
+                if other.dimension == dimension {
+                    let _ = other.tx.send(spawn_new_entity_pkt.clone());
+                    if let Some(ref epkt) = new_equip_pkt {
+                        let _ = other.tx.send(epkt.clone());
+                    }
                 }
             }
 
             let mut all_refs: Vec<(&GameProfile, i32, i32)> = existing_profiles
                 .iter()
-                .map(|(p, _, gm, _, _, _, _)| (p, *gm, 0))
+                .map(|(p, _, gm, _, _, _, _, _)| (p, *gm, 0))
                 .collect();
             all_refs.push((&profile, gamemode, 0));
             let _ = tx.send(encode_play_player_info_add(&all_refs));
 
-            for (other_profile, other_eid, _, other_pos, other_yaw, other_pitch, equip_pairs) in
+            for (other_profile, other_eid, _, other_dim, other_pos, other_yaw, other_pitch, equip_pairs) in
                 &existing_profiles
             {
+                if *other_dim != dimension {
+                    continue;
+                }
                 let _ = tx.send(encode_play_add_entity(
                     *other_eid,
                     other_profile.uuid,
@@ -6471,11 +6581,12 @@ fn process_event(
                                     if old != BlockStateId::AIR {
                                         pending_level_events.push((2001, pos, old.0 as i32));
                                         block_changes.push((pos, BlockStateId::AIR));
-                                        block_changes.extend(propagate_neighbor_updates(
+                                        block_changes.extend(propagate_neighbor_updates_ex(
                                             &mut sim.world.as_dim_world(pdim),
                                             &mut sim.dim_schedulers[dim_index(pdim)],
                                             now,
                                             &[pos],
+                                            pdim == DimensionId::Nether,
                                         ));
                                     }
                                 }
@@ -6499,11 +6610,12 @@ fn process_event(
                                     {
                                         pending_level_events.push((2001, pos, old.0 as i32));
                                         block_changes.push((pos, BlockStateId::AIR));
-                                        block_changes.extend(propagate_neighbor_updates(
+                                        block_changes.extend(propagate_neighbor_updates_ex(
                                             &mut sim.world.as_dim_world(pdim),
                                             &mut sim.dim_schedulers[dim_index(pdim)],
                                             now,
                                             &[pos],
+                                            pdim == DimensionId::Nether,
                                         ));
                                         if cur.props().destroy_speed > 0.0 {
                                             let tool = &mut p.inventory.slots[held_idx];
@@ -7163,11 +7275,12 @@ fn process_event(
                                                 seeds.push(sec_pos);
                                             }
                                         }
-                                        block_changes.extend(propagate_neighbor_updates(
+                                        block_changes.extend(propagate_neighbor_updates_ex(
                                             &mut sim.world.as_dim_world(pdim),
                                             &mut sim.dim_schedulers[dim_index(pdim)],
                                             now,
                                             &seeds,
+                                            pdim == DimensionId::Nether,
                                         ));
                                         if p.gamemode == 0 {
                                             if let Some((slot_idx, updated)) =
@@ -7772,7 +7885,7 @@ fn process_event(
                     .collect();
                 if let Ok(epkt) = encode_play_set_equipment(eid, &pairs) {
                     for (other_h, other) in sim.players.iter() {
-                        if other_h != handle {
+                        if other_h != handle && other.dimension == pdim {
                             let _ = other.tx.send(epkt.clone());
                         }
                     }
@@ -8163,11 +8276,12 @@ fn process_event(
                     CommandAction::SetBlock { pos, state } => {
                         if sim.world.set_block_and_relight_in(pdim, pos, state).is_some() {
                             block_changes.push((pos, state));
-                            block_changes.extend(propagate_neighbor_updates(
+                            block_changes.extend(propagate_neighbor_updates_ex(
                                 &mut sim.world.as_dim_world(pdim),
                                 &mut sim.dim_schedulers[dim_index(pdim)],
                                 now,
                                 &[pos],
+                                pdim == DimensionId::Nether,
                             ));
                             if let Some(p) = sim.players.get(handle) {
                                 if let Ok(pkt) = encode_play_system_chat(
@@ -8607,7 +8721,7 @@ fn process_event(
             if let Some((eid, pos, yaw, pitch, on_ground)) = moved {
                 let sync_pkt = encode_play_entity_position_sync(eid, pos, yaw, pitch, on_ground);
                 for (other_h, other) in sim.players.iter() {
-                    if other_h != handle {
+                    if other_h != handle && other.dimension == pdim {
                         let _ = other.tx.send(sync_pkt.clone());
                     }
                 }
@@ -8625,10 +8739,10 @@ fn process_event(
 
         TickEvent::ExtraPacket { handle, packet } => match packet {
             PlayExtraServerbound::Swing { hand } => {
-                if let Some(eid) = sim.players.get(handle).map(|p| p.entity_id) {
+                if let Some((eid, pdim)) = sim.players.get(handle).map(|p| (p.entity_id, p.dimension)) {
                     let spkt = encode_play_swing_animation(eid, hand, SwingAnimationType::Whack, 6);
                     for (other_h, other) in sim.players.iter() {
-                        if other_h != handle {
+                        if other_h != handle && other.dimension == pdim {
                             let _ = other.tx.send(spkt.clone());
                         }
                     }
@@ -8729,10 +8843,17 @@ fn process_event(
                             p.pitch = pitch;
                             stream_chunks_for_player(p, &mut sim.dim_tickets);
                         }
+                        let pdim = sim
+                            .players
+                            .get(handle)
+                            .map(|p| p.dimension)
+                            .unwrap_or(DimensionId::Overworld);
                         let vp =
                             encode_play_entity_position_sync(vid, new_pos, yaw, pitch, on_ground);
                         for (_, other) in sim.players.iter() {
-                            let _ = other.tx.send(vp.clone());
+                            if other.dimension == pdim {
+                                let _ = other.tx.send(vp.clone());
+                            }
                         }
                     }
                 }
@@ -8740,9 +8861,11 @@ fn process_event(
             PlayExtraServerbound::PlayerInput { flags } => {
                 let mut dismount_pkt = None;
                 let mut flags_sync = None;
+                let mut pdim = DimensionId::Overworld;
                 let new_sneak = (flags & player_input_flags::SHIFT) != 0;
                 let new_sprint = (flags & player_input_flags::SPRINT) != 0;
                 if let Some(p) = sim.players.get_mut(handle) {
+                    pdim = p.dimension;
                     let changed = p.is_sneaking != new_sneak || p.is_sprinting != new_sprint;
                     p.is_sneaking = new_sneak;
                     p.is_sprinting = new_sprint;
@@ -8760,6 +8883,9 @@ fn process_event(
                     }
                 }
                 for (_, other) in sim.players.iter() {
+                    if other.dimension != pdim {
+                        continue;
+                    }
                     if let Some(ref pkt) = dismount_pkt {
                         let _ = other.tx.send(pkt.clone());
                     }
@@ -8770,11 +8896,13 @@ fn process_event(
             }
             PlayExtraServerbound::PlayerCommand { action_id, .. } => {
                 if action_id == player_command_action::STOP_SLEEPING {
-                    if let Some(eid) = sim.players.get(handle).map(|p| p.entity_id) {
+                    if let Some((eid, pdim)) = sim.players.get(handle).map(|p| (p.entity_id, p.dimension)) {
                         if sim.sleep_manager.wake_player(eid) {
                             let pkt = encode_play_animate(eid, animate_action::WAKE_UP);
                             for (_, other) in sim.players.iter() {
-                                let _ = other.tx.send(pkt.clone());
+                                if other.dimension == pdim {
+                                    let _ = other.tx.send(pkt.clone());
+                                }
                             }
                         }
                     }
@@ -8785,7 +8913,9 @@ fn process_event(
                         | player_command_action::START_FALL_FLYING
                 ) {
                     let mut flags_sync = None;
+                    let mut pdim = DimensionId::Overworld;
                     if let Some(p) = sim.players.get_mut(handle) {
+                        pdim = p.dimension;
                         let mut changed = false;
                         if action_id == player_command_action::START_SPRINTING {
                             if !p.is_sprinting {
@@ -8817,7 +8947,9 @@ fn process_event(
                     }
                     if let Some(pkt) = flags_sync {
                         for (_, other) in sim.players.iter() {
-                            let _ = other.tx.send(pkt.clone());
+                            if other.dimension == pdim {
+                                let _ = other.tx.send(pkt.clone());
+                            }
                         }
                     }
                 }
