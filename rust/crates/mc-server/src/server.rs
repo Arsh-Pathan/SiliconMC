@@ -1069,6 +1069,18 @@ impl SimState {
             return;
         };
         if !fight.dragon_killed {
+            if let Ok(bpkt) = encode_play_boss_event_add(
+                self.dragon_boss_uuid,
+                &text_component("Ender Dragon"),
+                fight.boss_progress(),
+                BossBarColor::Pink,
+                BossBarOverlay::Progress,
+                false,
+                true,
+                false,
+            ) {
+                let _ = tx.send(bpkt);
+            }
             if let (Some(deid), Some(dtid)) = (
                 fight.dragon_eid,
                 static_registry_protocol_id("minecraft:entity_type", "minecraft:ender_dragon"),
@@ -9640,7 +9652,9 @@ fn process_event(
             }
             PlayExtra4Serverbound::ClientInformation { view_distance, .. } => {
                 if let Some(p) = sim.players.get_mut(handle) {
-                    p.view_distance = (view_distance as i32).clamp(2, 32);
+                    p.view_distance = (view_distance as i32)
+                        .min(ctx.config.view_distance)
+                        .clamp(1, 16);
                     stream_chunks_for_player_ex(p, &mut sim.dim_tickets, true);
                 }
             }
