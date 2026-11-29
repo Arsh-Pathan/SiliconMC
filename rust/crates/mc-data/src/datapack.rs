@@ -122,6 +122,74 @@ impl LoadedDatapacks {
             }
         }
 
+        if registries.is_empty() && !crate::EMBEDDED_REGISTRIES_BIN.is_empty() {
+            return Ok(Self::from_embedded_blob(
+                data_dir,
+                crate::EMBEDDED_REGISTRIES_BIN,
+            )?);
+        }
+
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            registries,
+        })
+    }
+
+    /// Decode the build-time compiled registry bundle (`EMBEDDED_REGISTRIES_BIN`).
+    pub fn from_embedded_blob(data_dir: &Path, blob: &[u8]) -> Result<Self, DatapackError> {
+        let mut cur = 0usize;
+        let read_u16 = |c: &mut usize| -> u16 {
+            let v = u16::from_le_bytes(blob[*c..*c + 2].try_into().unwrap());
+            *c += 2;
+            v
+        };
+        let read_u32 = |c: &mut usize| -> u32 {
+            let v = u32::from_le_bytes(blob[*c..*c + 4].try_into().unwrap());
+            *c += 4;
+            v
+        };
+        let mut registries = IndexMap::new();
+        if blob.len() >= 4 {
+            let reg_count = read_u32(&mut cur) as usize;
+            for _ in 0..reg_count {
+                let rlen = read_u16(&mut cur) as usize;
+                let reg_id = std::str::from_utf8(&blob[cur..cur + rlen])
+                    .unwrap_or_default()
+                    .to_string();
+                cur += rlen;
+                let entry_count = read_u32(&mut cur) as usize;
+                let mut entries = Vec::with_capacity(entry_count);
+                let mut id_to_index = IndexMap::with_capacity(entry_count);
+                for idx in 0..entry_count {
+                    let elen = read_u16(&mut cur) as usize;
+                    let entry_id = std::str::from_utf8(&blob[cur..cur + elen])
+                        .unwrap_or_default()
+                        .to_string();
+                    cur += elen;
+                    let jlen = read_u32(&mut cur) as usize;
+                    let json_str = std::str::from_utf8(&blob[cur..cur + jlen]).unwrap_or("{}");
+                    cur += jlen;
+                    let json_val: serde_json::Value =
+                        serde_json::from_str(json_str).map_err(|source| DatapackError::Json {
+                            path: data_dir.join(&entry_id),
+                            source,
+                        })?;
+                    id_to_index.insert(entry_id.clone(), idx as u32);
+                    entries.push(DynamicRegistryEntry {
+                        id: entry_id,
+                        data: Some(NbtTag::from_json(&json_val)),
+                    });
+                }
+                registries.insert(
+                    reg_id.clone(),
+                    DynamicRegistry {
+                        registry_id: reg_id,
+                        entries,
+                        id_to_index,
+                    },
+                );
+            }
+        }
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             registries,
@@ -226,5 +294,23 @@ mod tests {
             rust_ids.sort_unstable();
             assert_eq!(rust_ids, java_ids, "Entry IDs mismatch in registry {reg_id}");
         }
+    }
+
+    #[test]
+    fn embedded_registries_matches_disk_data_dir() {
+        let data_dir = OracleClient::repo_root()
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("data");
+        let disk = LoadedDatapacks::load_from_data_dir(&data_dir).unwrap();
+        let fallback = LoadedDatapacks::load_from_data_dir(Path::new("__nonexistent_data_dir__")).unwrap();
+        assert_eq!(fallback.registries.len(), disk.registries.len());
+        assert_eq!(fallback.registries.len(), 32);
+        for (reg_id, dreg) in &disk.registries {
+            let freg = fallback.registries.get(reg_id).expect("missing embedded reg");
+            assert_eq!(freg.entries.len(), dreg.entries.len(), "entry count mismatch for {reg_id}");
+        }
+        assert!(!crate::EMBEDDED_NETWORK_TAGS_BIN.is_empty());
     }
 }

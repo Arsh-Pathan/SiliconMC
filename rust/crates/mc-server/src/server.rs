@@ -383,7 +383,14 @@ impl MinecraftServer {
         let network_tags_payload = config
             .network_tags_path
             .as_ref()
-            .and_then(|p| std::fs::read(p).ok());
+            .and_then(|p| std::fs::read(p).ok())
+            .or_else(|| {
+                if !mc_data::EMBEDDED_NETWORK_TAGS_BIN.is_empty() {
+                    Some(mc_data::EMBEDDED_NETWORK_TAGS_BIN.to_vec())
+                } else {
+                    None
+                }
+            });
         if let Some(ref bytes) = network_tags_payload {
             info!("Loaded vanilla network tags payload ({} bytes)", bytes.len());
         } else {

@@ -94,14 +94,22 @@ fn find_default_tags_path() -> Option<PathBuf> {
             "rust/fixtures/vanilla_network_tags.bin",
             "fixtures/vanilla_network_tags.bin",
             "vanilla_network_tags.bin",
+            "SiliconMC/rust/fixtures/vanilla_network_tags.bin",
         ],
         false,
     )
 }
 
 fn find_default_data_dir() -> PathBuf {
-    search_ancestors(&["src/main/resources/data", "data"], true)
-        .unwrap_or_else(|| PathBuf::from("src/main/resources/data"))
+    search_ancestors(
+        &[
+            "src/main/resources/data",
+            "data",
+            "SiliconMC/src/main/resources/data",
+        ],
+        true,
+    )
+    .unwrap_or_else(|| PathBuf::from("src/main/resources/data"))
 }
 
 impl ServerConfig {

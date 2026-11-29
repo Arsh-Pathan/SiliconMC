@@ -223,4 +223,116 @@ fn main() {
     writeln!(w, "];").unwrap();
 
     w.flush().unwrap();
+
+    write_embedded_registries(repo_root, &out_dir);
+    write_embedded_network_tags(repo_root, &out_dir);
+}
+
+fn collect_build_json_files(
+    base: &std::path::Path,
+    cur: &std::path::Path,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(rd) = fs::read_dir(cur) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_build_json_files(base, &path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let rel = path.strip_prefix(base).unwrap();
+            let mut key = rel.to_string_lossy().replace('\\', "/");
+            if let Some(s) = key.strip_suffix(".json") {
+                key = s.to_string();
+            }
+            out.push((key, path));
+        }
+    }
+}
+
+fn write_embedded_registries(repo_root: &std::path::Path, out_dir: &std::path::Path) {
+    const REGS: &[(&str, &str)] = &[
+        ("minecraft:worldgen/biome", "worldgen/biome"),
+        ("minecraft:chat_type", "chat_type"),
+        ("minecraft:trim_pattern", "trim_pattern"),
+        ("minecraft:trim_material", "trim_material"),
+        ("minecraft:wolf_variant", "wolf_variant"),
+        ("minecraft:wolf_sound_variant", "wolf_sound_variant"),
+        ("minecraft:pig_variant", "pig_variant"),
+        ("minecraft:pig_sound_variant", "pig_sound_variant"),
+        ("minecraft:frog_variant", "frog_variant"),
+        ("minecraft:cat_variant", "cat_variant"),
+        ("minecraft:cat_sound_variant", "cat_sound_variant"),
+        ("minecraft:cow_sound_variant", "cow_sound_variant"),
+        ("minecraft:cow_variant", "cow_variant"),
+        ("minecraft:chicken_sound_variant", "chicken_sound_variant"),
+        ("minecraft:chicken_variant", "chicken_variant"),
+        ("minecraft:zombie_nautilus_variant", "zombie_nautilus_variant"),
+        ("minecraft:painting_variant", "painting_variant"),
+        ("minecraft:sulfur_cube_archetype", "sulfur_cube_archetype"),
+        ("minecraft:dimension_type", "dimension_type"),
+        ("minecraft:damage_type", "damage_type"),
+        ("minecraft:banner_pattern", "banner_pattern"),
+        ("minecraft:enchantment", "enchantment"),
+        ("minecraft:jukebox_song", "jukebox_song"),
+        ("minecraft:instrument", "instrument"),
+        ("minecraft:test_environment", "test_environment"),
+        ("minecraft:test_instance", "test_instance"),
+        ("minecraft:dialog", "dialog"),
+        ("minecraft:world_clock", "world_clock"),
+        ("minecraft:timeline", "timeline"),
+        ("minecraft:decorated_pot_pattern", "decorated_pot_pattern"),
+        ("minecraft:block_transformer", "block_transformer"),
+        ("minecraft:worldgen/block_state_provider", "worldgen/block_state_provider"),
+    ];
+    let mc_dir = repo_root.join("src").join("main").join("resources").join("data").join("minecraft");
+    let mut regs_data: Vec<(&str, Vec<(String, String)>)> = Vec::new();
+    if mc_dir.is_dir() {
+        for &(reg_id, rel_dir) in REGS {
+            let dir = mc_dir.join(rel_dir);
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut files = Vec::new();
+            collect_build_json_files(&dir, &dir, &mut files);
+            files.sort();
+            let mut entries = Vec::with_capacity(files.len());
+            for (rel_name, full_path) in files {
+                if let Ok(raw) = fs::read_to_string(&full_path) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Ok(compact) = serde_json::to_string(&val) {
+                            entries.push((format!("minecraft:{rel_name}"), compact));
+                        }
+                    }
+                }
+            }
+            if !entries.is_empty() {
+                regs_data.push((reg_id, entries));
+            }
+        }
+    }
+    let out_path = out_dir.join("embedded_registries.bin");
+    let mut out = BufWriter::new(File::create(out_path).unwrap());
+    out.write_all(&(regs_data.len() as u32).to_le_bytes()).unwrap();
+    for (reg_id, entries) in regs_data {
+        let rb = reg_id.as_bytes();
+        out.write_all(&(rb.len() as u16).to_le_bytes()).unwrap();
+        out.write_all(rb).unwrap();
+        out.write_all(&(entries.len() as u32).to_le_bytes()).unwrap();
+        for (eid, json_str) in entries {
+            let eb = eid.as_bytes();
+            let jb = json_str.as_bytes();
+            out.write_all(&(eb.len() as u16).to_le_bytes()).unwrap();
+            out.write_all(eb).unwrap();
+            out.write_all(&(jb.len() as u32).to_le_bytes()).unwrap();
+            out.write_all(jb).unwrap();
+        }
+    }
+    out.flush().unwrap();
+}
+
+fn write_embedded_network_tags(repo_root: &std::path::Path, out_dir: &std::path::Path) {
+    let tags_path = repo_root.join("rust").join("fixtures").join("vanilla_network_tags.bin");
+    println!("cargo:rerun-if-changed={}", tags_path.display());
+    let bytes = fs::read(&tags_path).unwrap_or_default();
+    fs::write(out_dir.join("embedded_network_tags.bin"), bytes).unwrap();
 }

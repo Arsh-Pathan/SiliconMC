@@ -12,6 +12,14 @@ use std::collections::BTreeMap;
 
 include!(concat!(env!("OUT_DIR"), "/generated_data.rs"));
 
+/// Pre-compiled compact blob of the 32 synchronized dynamic registries (empty if built without `src/main/resources/data`).
+pub static EMBEDDED_REGISTRIES_BIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_registries.bin"));
+
+/// Embedded copy of `vanilla_network_tags.bin` for zero-config standalone server launches.
+pub static EMBEDDED_NETWORK_TAGS_BIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_network_tags.bin"));
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BlockStateId(pub u32);
 
