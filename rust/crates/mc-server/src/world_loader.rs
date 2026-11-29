@@ -649,58 +649,99 @@ impl WorldStore {
         }
     }
 
-    /// Tick all loaded furnace block entities for 1 server tick.
-    pub fn tick_furnaces(&mut self) -> Vec<(BlockPos, FurnaceTickResult, [i16; 4])> {
+    /// Tick all loaded furnace block entities across Overworld, Nether, and End for 1 server tick.
+    pub fn tick_furnaces_all_dims(
+        &mut self,
+    ) -> Vec<(DimensionId, BlockPos, FurnaceTickResult, [i16; 4])> {
         let mut updates = Vec::new();
-        for chunk in self.chunks.values_mut() {
-            let mut chunk_dirty = false;
-            for (&pos, be) in chunk.block_entities.iter_mut() {
-                if matches!(be.kind, BlockEntityKind::Furnace { .. }) {
-                    let res = be.tick_furnace();
-                    if res.changed {
-                        chunk_dirty = true;
-                        let data = match &be.kind {
-                            BlockEntityKind::Furnace {
-                                lit_time,
-                                lit_duration,
-                                cook_progress,
-                                cook_total,
-                                ..
-                            } => [*lit_time, *lit_duration, *cook_progress, *cook_total],
-                            _ => [0; 4],
-                        };
-                        updates.push((pos, res, data));
+        for (dim, map) in [
+            (DimensionId::Overworld, &mut self.chunks),
+            (DimensionId::Nether, &mut self.nether_chunks),
+            (DimensionId::End, &mut self.end_chunks),
+        ] {
+            for chunk in map.values_mut() {
+                let mut chunk_dirty = false;
+                for (&pos, be) in chunk.block_entities.iter_mut() {
+                    if matches!(be.kind, BlockEntityKind::Furnace { .. }) {
+                        let res = be.tick_furnace();
+                        if res.changed {
+                            chunk_dirty = true;
+                            let data = match &be.kind {
+                                BlockEntityKind::Furnace {
+                                    lit_time,
+                                    lit_duration,
+                                    cook_progress,
+                                    cook_total,
+                                    ..
+                                } => [*lit_time, *lit_duration, *cook_progress, *cook_total],
+                                _ => [0; 4],
+                            };
+                            updates.push((dim, pos, res, data));
+                        }
                     }
                 }
-            }
-            if chunk_dirty {
-                chunk.dirty = true;
+                if chunk_dirty {
+                    chunk.dirty = true;
+                }
             }
         }
         updates
     }
 
-    /// Tick all loaded Brewing Stand block entities for 1 server tick.
-    /// Returns `(pos, brew_time, fuel, slots_changed)` for every brewing stand that changed.
-    pub fn tick_brewing_stands(&mut self) -> Vec<(BlockPos, i16, u8, bool)> {
+    /// Tick all loaded Overworld furnace block entities for 1 server tick.
+    pub fn tick_furnaces(&mut self) -> Vec<(BlockPos, FurnaceTickResult, [i16; 4])> {
+        self.tick_furnaces_all_dims()
+            .into_iter()
+            .filter_map(|(dim, pos, res, data)| {
+                if dim == DimensionId::Overworld {
+                    Some((pos, res, data))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Tick all loaded Brewing Stand block entities across Overworld, Nether, and End for 1 server tick.
+    pub fn tick_brewing_stands_all_dims(&mut self) -> Vec<(DimensionId, BlockPos, i16, u8, bool)> {
         let mut updates = Vec::new();
-        for chunk in self.chunks.values_mut() {
-            let mut chunk_dirty = false;
-            for (&pos, be) in chunk.block_entities.iter_mut() {
-                if let BlockEntityKind::BrewingStand { state } = &mut be.kind {
-                    let prev_slots = state.slots.clone();
-                    if state.tick_brewing() {
-                        chunk_dirty = true;
-                        let slots_changed = state.slots != prev_slots;
-                        updates.push((pos, state.brew_time, state.fuel, slots_changed));
+        for (dim, map) in [
+            (DimensionId::Overworld, &mut self.chunks),
+            (DimensionId::Nether, &mut self.nether_chunks),
+            (DimensionId::End, &mut self.end_chunks),
+        ] {
+            for chunk in map.values_mut() {
+                let mut chunk_dirty = false;
+                for (&pos, be) in chunk.block_entities.iter_mut() {
+                    if let BlockEntityKind::BrewingStand { state } = &mut be.kind {
+                        let prev_slots = state.slots.clone();
+                        if state.tick_brewing() {
+                            chunk_dirty = true;
+                            let slots_changed = state.slots != prev_slots;
+                            updates.push((dim, pos, state.brew_time, state.fuel, slots_changed));
+                        }
                     }
                 }
-            }
-            if chunk_dirty {
-                chunk.dirty = true;
+                if chunk_dirty {
+                    chunk.dirty = true;
+                }
             }
         }
         updates
+    }
+
+    /// Tick all loaded Overworld Brewing Stand block entities for 1 server tick.
+    pub fn tick_brewing_stands(&mut self) -> Vec<(BlockPos, i16, u8, bool)> {
+        self.tick_brewing_stands_all_dims()
+            .into_iter()
+            .filter_map(|(dim, pos, bt, fuel, sc)| {
+                if dim == DimensionId::Overworld {
+                    Some((pos, bt, fuel, sc))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Tick loaded Jukeboxes (record playback counters) and Beacons (recompute pyramid level
@@ -862,24 +903,42 @@ impl WorldStore {
     /// Tick all loaded hoppers (8-tick transfer cooldown, redstone lock, pull from above, push to facing).
     /// Returns positions of all containers whose contents changed.
     pub fn tick_hoppers(&mut self) -> Vec<BlockPos> {
-        let hopper_positions: Vec<BlockPos> = self
-            .chunks
-            .values()
-            .flat_map(|c| {
-                c.block_entities.iter().filter_map(|(&pos, be)| {
+        self.tick_hoppers_all_dims()
+            .into_iter()
+            .filter_map(|(dim, pos)| {
+                if dim == DimensionId::Overworld {
+                    Some(pos)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn tick_hoppers_all_dims(&mut self) -> Vec<(DimensionId, BlockPos)> {
+        let hopper_positions: Vec<(DimensionId, BlockPos)> = [
+            (DimensionId::Overworld, &self.chunks),
+            (DimensionId::Nether, &self.nether_chunks),
+            (DimensionId::End, &self.end_chunks),
+        ]
+        .into_iter()
+        .flat_map(|(dim, map)| {
+            map.values().flat_map(move |c| {
+                c.block_entities.iter().filter_map(move |(&pos, be)| {
                     if matches!(be.kind, BlockEntityKind::Hopper { .. }) {
-                        Some(pos)
+                        Some((dim, pos))
                     } else {
                         None
                     }
                 })
             })
-            .collect();
+        })
+        .collect();
 
         let mut modified = Vec::new();
-        for pos in hopper_positions {
+        for (dim, pos) in hopper_positions {
             let ready = {
-                let Some(be) = self.chunks.get_mut(&pos.chunk_pos()).and_then(|c| c.block_entities.get_mut(&pos)) else {
+                let Some(be) = self.get_block_entity_mut_in(dim, pos) else {
                     continue;
                 };
                 let BlockEntityKind::Hopper { transfer_cooldown, .. } = &mut be.kind else {
@@ -896,10 +955,14 @@ impl WorldStore {
                 continue;
             }
             // Redstone-locked hoppers pause transfer
-            if best_neighbor_signal(self, pos) > 0 {
+            let is_locked = {
+                let mut dw = self.as_dim_world(dim);
+                best_neighbor_signal(&mut dw, pos) > 0
+            };
+            if is_locked {
                 continue;
             }
-            let st = self.get_block(pos);
+            let st = self.get_block_in(dim, pos);
             let facing = block_behavior(st.0).facing;
             let (dx, dy, dz) = match facing {
                 0 => (0, -1, 0),
@@ -914,16 +977,16 @@ impl WorldStore {
 
             // 1. Push 1 item from hopper -> target container
             let candidate = self
-                .get_block_entity(pos)
+                .get_block_entity_in(dim, pos)
                 .and_then(|be| be.items_slice())
                 .and_then(|slots| slots.iter().enumerate().find(|(_, s)| !s.is_empty()).map(|(i, s)| (i, s.clone())));
             if let Some((slot_idx, item)) = candidate {
                 let inserted = self
-                    .get_block_entity_mut(target_pos)
+                    .get_block_entity_mut_in(dim, target_pos)
                     .map(|dst| dst.try_insert_one(&item, dy == -1))
                     .unwrap_or(false);
                 if inserted {
-                    if let Some(src) = self.get_block_entity_mut(pos) {
+                    if let Some(src) = self.get_block_entity_mut_in(dim, pos) {
                         if let Some(slots) = src.items_slice_mut() {
                             if slots[slot_idx].count <= 1 {
                                 slots[slot_idx] = mc_world::ItemStack::EMPTY;
@@ -932,8 +995,8 @@ impl WorldStore {
                             }
                         }
                     }
-                    modified.push(pos);
-                    modified.push(target_pos);
+                    modified.push((dim, pos));
+                    modified.push((dim, target_pos));
                     moved = true;
                 }
             }
@@ -941,25 +1004,25 @@ impl WorldStore {
             // 2. Pull 1 item from container directly above -> hopper
             let above_pos = pos.offset(0, 1, 0);
             let pulled = self
-                .get_block_entity_mut(above_pos)
+                .get_block_entity_mut_in(dim, above_pos)
                 .and_then(|src| src.try_extract_one());
             if let Some(item) = pulled {
                 let ok = self
-                    .get_block_entity_mut(pos)
+                    .get_block_entity_mut_in(dim, pos)
                     .map(|dst| dst.try_insert_one(&item, true))
                     .unwrap_or(false);
                 if ok {
-                    modified.push(above_pos);
-                    modified.push(pos);
+                    modified.push((dim, above_pos));
+                    modified.push((dim, pos));
                     moved = true;
-                } else if let Some(src) = self.get_block_entity_mut(above_pos) {
+                } else if let Some(src) = self.get_block_entity_mut_in(dim, above_pos) {
                     // Put back if hopper was full
                     let _ = src.try_insert_one(&item, true);
                 }
             }
 
             if moved {
-                if let Some(be) = self.get_block_entity_mut(pos) {
+                if let Some(be) = self.get_block_entity_mut_in(dim, pos) {
                     if let BlockEntityKind::Hopper { transfer_cooldown, .. } = &mut be.kind {
                         *transfer_cooldown = 8;
                     }
@@ -1101,22 +1164,10 @@ impl BlockWorld for DimBlockWorld<'_> {
     }
 
     fn container_comparator_signal(&self, pos: BlockPos) -> u8 {
-        if self.dim == DimensionId::Overworld {
-            self.store
-                .get_block_entity(pos)
-                .map(|be| be.comparator_signal())
-                .unwrap_or(0)
-        } else {
-            let map = match self.dim {
-                DimensionId::Overworld => &self.store.chunks,
-                DimensionId::Nether => &self.store.nether_chunks,
-                DimensionId::End => &self.store.end_chunks,
-            };
-            map.get(&pos.chunk_pos())
-                .and_then(|c| c.block_entities.get(&pos))
-                .map(|be| be.comparator_signal())
-                .unwrap_or(0)
-        }
+        self.store
+            .get_block_entity_in(self.dim, pos)
+            .map(|be| be.comparator_signal())
+            .unwrap_or(0)
     }
 }
 
@@ -1126,6 +1177,56 @@ mod tests {
     use mc_oracle::{OracleClient, with_oracle};
     use mc_proto::encode_play_level_chunk_with_light;
     use std::time::Instant;
+
+    #[test]
+    fn nether_furnace_and_hopper_tick_all_dims() {
+        let root = OracleClient::repo_root();
+        let data_dir = root.join("src").join("main").join("resources").join("data");
+        let datapacks = Arc::new(LoadedDatapacks::load_from_data_dir(&data_dir).unwrap());
+        let tmp_dir = std::env::temp_dir().join("siliconmc_test_nether_be_tick");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut store = WorldStore::open(&tmp_dir, datapacks, 42, "flat");
+
+        let furnace_pos = BlockPos::new(4, 64, 4);
+        let hopper_pos = BlockPos::new(5, 65, 4);
+        let chest_pos = BlockPos::new(5, 64, 4);
+
+        let furnace_st = mc_data::default_state_id("minecraft:furnace").unwrap();
+        let hopper_st = mc_data::default_state_id("minecraft:hopper").unwrap();
+        let chest_st = mc_data::default_state_id("minecraft:chest").unwrap();
+        store.set_block_and_relight_in(DimensionId::Nether, furnace_pos, furnace_st);
+        store.set_block_and_relight_in(DimensionId::Nether, chest_pos, chest_st);
+        store.set_block_and_relight_in(DimensionId::Nether, hopper_pos, hopper_st);
+
+        let raw_iron = mc_world::ItemStack::from_name("minecraft:raw_iron", 1).unwrap();
+        let coal = mc_world::ItemStack::from_name("minecraft:coal", 1).unwrap();
+        {
+            let be = store.ensure_block_entity_in(DimensionId::Nether, furnace_pos).unwrap();
+            let slots = be.items_slice_mut().unwrap();
+            slots[0] = raw_iron;
+            slots[1] = coal;
+        }
+        {
+            let be = store.ensure_block_entity_in(DimensionId::Nether, hopper_pos).unwrap();
+            be.items_slice_mut().unwrap()[0] =
+                mc_world::ItemStack::from_name("minecraft:gold_ingot", 1).unwrap();
+        }
+
+        let furn_updates = store.tick_furnaces_all_dims();
+        assert!(
+            furn_updates.iter().any(|(d, p, _, _)| *d == DimensionId::Nether && *p == furnace_pos),
+            "Expected Nether furnace tick update"
+        );
+        let hop_updates = store.tick_hoppers_all_dims();
+        assert!(
+            hop_updates.iter().any(|(d, p)| *d == DimensionId::Nether && *p == chest_pos),
+            "Expected Nether hopper to transfer into Nether chest below"
+        );
+        let chest_be = store.get_block_entity_in(DimensionId::Nether, chest_pos).unwrap();
+        assert_eq!(chest_be.items_slice().unwrap()[0].count, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 
     #[test]
     fn generated_overworld_chunks_roundtrip_oracle_and_measure_timing() {

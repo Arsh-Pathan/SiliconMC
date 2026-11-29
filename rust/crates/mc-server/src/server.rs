@@ -2493,73 +2493,83 @@ impl SimState {
             }
         }
 
-        // 4. Tick all loaded furnace block entities (smelting, fuel, lit state, viewer sync)
-        let furnace_updates = self.world.tick_furnaces();
-        let mut lit_changes = Vec::new();
-        for (pos, res, data) in furnace_updates {
+        // 4. Tick all loaded furnace block entities across all dimensions (smelting, fuel, lit state, viewer sync)
+        let furnace_updates = self.world.tick_furnaces_all_dims();
+        let mut lit_changes: Vec<(DimensionId, BlockPos, BlockStateId)> = Vec::new();
+        for (dim, pos, res, data) in furnace_updates {
             if let Some(now_lit) = res.lit_changed_to {
-                let st = self.world.get_block(pos);
+                let st = self.world.get_block_in(dim, pos);
                 let beh = block_behavior(st.0);
                 if beh.is_lit() != now_lit {
                     if let Some(toggled) = beh.toggled_lit() {
                         let ns = BlockStateId(toggled);
-                        if self.world.set_block_and_relight(pos, ns).is_some() {
-                            lit_changes.push((pos, ns));
+                        if self.world.set_block_and_relight_in(dim, pos, ns).is_some() {
+                            lit_changes.push((dim, pos, ns));
                         }
                     }
                 }
             }
             if res.data_changed {
                 for (_, p) in self.players.iter() {
-                    if let Some(OpenMenu::Furnace {
-                        container_id,
-                        pos: fpos,
-                    }) = &p.open_menu
-                    {
-                        if *fpos == pos {
-                            for (idx, &val) in data.iter().enumerate() {
-                                let _ = p.tx.send(encode_play_container_set_data(
-                                    *container_id,
-                                    idx as i16,
-                                    val,
-                                ));
+                    if p.dimension == dim {
+                        if let Some(OpenMenu::Furnace {
+                            container_id,
+                            pos: fpos,
+                        }) = &p.open_menu
+                        {
+                            if *fpos == pos {
+                                for (idx, &val) in data.iter().enumerate() {
+                                    let _ = p.tx.send(encode_play_container_set_data(
+                                        *container_id,
+                                        idx as i16,
+                                        val,
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
             if res.slots_changed {
-                self.sync_open_block_container(pos);
+                self.sync_open_block_container_in(dim, pos);
             }
         }
-        self.broadcast_block_changes(&lit_changes);
-
-        // 5. Tick all loaded hoppers & brewing stands and sync modified container viewers
-        let hopper_modified = self.world.tick_hoppers();
-        for pos in hopper_modified {
-            self.sync_open_block_container(pos);
+        for dim in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End] {
+            let dim_ch: Vec<(BlockPos, BlockStateId)> = lit_changes
+                .iter()
+                .filter_map(|&(d, p, s)| if d == dim { Some((p, s)) } else { None })
+                .collect();
+            self.broadcast_block_changes_in(dim, &dim_ch);
         }
 
-        let brew_updates = self.world.tick_brewing_stands();
+        // 5. Tick all loaded hoppers & brewing stands across all dimensions and sync modified container viewers
+        let hopper_modified = self.world.tick_hoppers_all_dims();
+        for (dim, pos) in hopper_modified {
+            self.sync_open_block_container_in(dim, pos);
+        }
+
+        let brew_updates = self.world.tick_brewing_stands_all_dims();
         let mut brew_winners = Vec::new();
-        for (pos, brew_time, fuel, slots_changed) in brew_updates {
+        for (dim, pos, brew_time, fuel, slots_changed) in brew_updates {
             for (ph, p) in self.players.iter() {
-                if let Some(OpenMenu::Workstation(WorkstationMenu::BrewingStand {
-                    container_id,
-                    pos: bpos,
-                })) = &p.open_menu
-                {
-                    if *bpos == pos {
-                        let _ = p.tx.send(encode_play_container_set_data(*container_id, 0, brew_time));
-                        let _ = p.tx.send(encode_play_container_set_data(*container_id, 1, fuel as i16));
-                        if slots_changed && brew_time == 0 {
-                            brew_winners.push(ph);
+                if p.dimension == dim {
+                    if let Some(OpenMenu::Workstation(WorkstationMenu::BrewingStand {
+                        container_id,
+                        pos: bpos,
+                    })) = &p.open_menu
+                    {
+                        if *bpos == pos {
+                            let _ = p.tx.send(encode_play_container_set_data(*container_id, 0, brew_time));
+                            let _ = p.tx.send(encode_play_container_set_data(*container_id, 1, fuel as i16));
+                            if slots_changed && brew_time == 0 {
+                                brew_winners.push(ph);
+                            }
                         }
                     }
                 }
             }
             if slots_changed {
-                self.sync_open_block_container(pos);
+                self.sync_open_block_container_in(dim, pos);
             }
         }
         for ph in brew_winners {
@@ -3247,30 +3257,34 @@ impl SimState {
 
         let rts = self.world.gamerules.random_tick_speed().max(0) as u32;
         if rts > 0 && now % 20 == 0 {
-            let center_chunks: Vec<ChunkPos> = self
+            let active_centers: Vec<(DimensionId, ChunkPos)> = self
                 .players
                 .iter()
-                .filter_map(|(_, p)| {
-                    if p.dimension == DimensionId::Overworld {
-                        Some(p.center_chunk)
-                    } else {
-                        None
-                    }
-                })
+                .map(|(_, p)| (p.dimension, p.center_chunk))
                 .collect();
-            let mut rt_changes = Vec::new();
-            for cp in center_chunks {
-                rt_changes.extend(run_chunk_random_ticks(
-                    &mut self.world,
-                    cp.x,
-                    cp.z,
-                    -64,
-                    320,
-                    rts,
-                    now.wrapping_mul(1_000_003),
-                ));
+            for dim in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End] {
+                let (min_y, max_y) = match dim {
+                    DimensionId::Overworld => (-64, 320),
+                    DimensionId::Nether => (0, 128),
+                    DimensionId::End => (0, 256),
+                };
+                let mut rt_changes = Vec::new();
+                for &(d, cp) in &active_centers {
+                    if d == dim {
+                        let mut dw = self.world.as_dim_world(dim);
+                        rt_changes.extend(run_chunk_random_ticks(
+                            &mut dw,
+                            cp.x,
+                            cp.z,
+                            min_y,
+                            max_y,
+                            rts,
+                            now.wrapping_mul(1_000_003),
+                        ));
+                    }
+                }
+                self.broadcast_block_changes_in(dim, &rt_changes);
             }
-            self.broadcast_block_changes(&rt_changes);
         }
 
         let portal_candidates: Vec<(PlayerHandle, DimensionId, BlockPos)> = self
@@ -3349,10 +3363,17 @@ impl SimState {
     }
 
     fn sync_open_block_container(&mut self, pos: BlockPos) {
+        self.sync_open_block_container_in(DimensionId::Overworld, pos);
+    }
+
+    fn sync_open_block_container_in(&mut self, dim: DimensionId, pos: BlockPos) {
         let viewers: Vec<(PlayerHandle, i32)> = self
             .players
             .iter()
             .filter_map(|(h, p)| {
+                if p.dimension != dim {
+                    return None;
+                }
                 let m = p.open_menu.as_ref()?;
                 if m.block_pos() == Some(pos) {
                     Some((h, m.container_id()))
@@ -3768,7 +3789,7 @@ impl SimState {
                             self.award_player_advancements(handle, |adv| adv.check_traded_villager());
                         }
                         if let Some(bp) = sync_pos {
-                            self.sync_open_block_container(bp);
+                            self.sync_open_block_container_in(pdim, bp);
                         }
                         for (pos, vel, stack) in extra_drops {
                             let eid = self.alloc_entity_id();
@@ -3897,7 +3918,7 @@ impl SimState {
                         }
 
                         if let Some(bp) = block_pos {
-                            self.sync_open_block_container(bp);
+                            self.sync_open_block_container_in(pdim, bp);
                         }
                         if let Some((out_name, xp)) = output_taken {
                             if xp > 0 {
