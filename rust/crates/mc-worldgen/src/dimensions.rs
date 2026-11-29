@@ -468,6 +468,7 @@ impl NetherGenerator {
 
 /// Complete Minecraft 26.3 The End terrain & biome generator (`EndIslandFunction` + `BlendedNoise`).
 pub struct EndGenerator {
+    pub seed: i64,
     base_noise: BlendedNoise,
     island_noise: SimplexNoise,
     end_stone: u32,
@@ -488,6 +489,7 @@ impl EndGenerator {
             .unwrap_or(BlockStateId::STONE)
             .0;
         Self {
+            seed,
             base_noise,
             island_noise,
             end_stone,
@@ -652,6 +654,12 @@ impl EndGenerator {
             block_entities: BTreeMap::new(),
             dirty: false,
         };
+        crate::structures::place_natural_end_structures(
+            &mut chunk,
+            self.seed,
+            bname,
+            &datapacks.data_dir,
+        );
         chunk.recalc_all_heightmaps();
         LightEngine::compute_initial_chunk_light(&mut chunk);
         chunk

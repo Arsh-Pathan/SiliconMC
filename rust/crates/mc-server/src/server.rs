@@ -207,6 +207,7 @@ struct PlayerEntity {
     air_ticks: i32,
     fire_ticks: i32,
     recipe_book_settings: RecipeBookSettingsWire,
+    seen_recipes: HashSet<i32>,
     bundle_selections: HashMap<i32, i32>,
     center_chunk: ChunkPos,
     loaded_chunks: HashSet<ChunkPos>,
@@ -640,8 +641,134 @@ impl SimState {
             .unwrap_or(DimensionId::Overworld)
     }
 
+    fn sea_level_for(&self, dim: DimensionId) -> i32 {
+        if dim == DimensionId::Overworld && self.world.is_flat() {
+            -63
+        } else {
+            dim.sea_level()
+        }
+    }
+
+    fn is_flat_dim(&self, _dim: DimensionId) -> bool {
+        self.world.is_flat()
+    }
+
     fn tickets_mut(&mut self, dim: DimensionId) -> &mut ChunkTicketManager {
         &mut self.dim_tickets[dim_index(dim)]
+    }
+
+    fn tick_command_blocks(&mut self, now: u64) {
+        let due = self.world.collect_due_command_blocks_all_dims();
+        for (dim, pos, raw_cmd) in due {
+            let trimmed = raw_cmd.trim().strip_prefix('/').unwrap_or(raw_cmd.trim());
+            let origin = Vec3::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5);
+            let (dim_min_y, dim_max_y) = match dim {
+                DimensionId::Overworld => (-64, 320),
+                DimensionId::Nether => (0, 128),
+                DimensionId::End => (0, 256),
+            };
+            if let Some(extra) = parse_extra_command(trimmed, origin) {
+                match extra {
+                    ExtraCommandAction::Fill { min, max, state, mode } => {
+                        let min_x = min.x.min(max.x);
+                        let max_x = min.x.max(max.x);
+                        let min_y = min.y.min(max.y).max(dim_min_y);
+                        let max_y = min.y.max(max.y).min(dim_max_y - 1);
+                        let min_z = min.z.min(max.z);
+                        let max_z = min.z.max(max.z);
+                        let mut changes = Vec::new();
+                        let mut seeds = Vec::new();
+                        for y in min_y..=max_y {
+                            for z in min_z..=max_z {
+                                for x in min_x..=max_x {
+                                    let bp = BlockPos::new(x, y, z);
+                                    let existing = self.world.get_block_in(dim, bp);
+                                    let place = match mode {
+                                        FillMode::Keep => existing.is_air(),
+                                        _ => true,
+                                    };
+                                    if place && self.world.set_block_and_relight_in(dim, bp, state).is_some() {
+                                        changes.push((bp, state));
+                                        seeds.push(bp);
+                                    }
+                                }
+                            }
+                        }
+                        if !seeds.is_empty() {
+                            let mut dw = self.world.as_dim_world(dim);
+                            changes.extend(propagate_neighbor_updates_ex(
+                                &mut dw,
+                                &mut self.dim_schedulers[dim_index(dim)],
+                                now,
+                                &seeds,
+                                dim == DimensionId::Nether,
+                            ));
+                        }
+                        self.broadcast_block_changes_in(dim, &changes);
+                    }
+                    ExtraCommandAction::SetDifficulty(d) => {
+                        self.world.difficulty = d;
+                        let diff = match d {
+                            0 => Difficulty::Peaceful,
+                            1 => Difficulty::Easy,
+                            2 => Difficulty::Normal,
+                            _ => Difficulty::Hard,
+                        };
+                        let dpkt = encode_play_change_difficulty(diff, false);
+                        for (_, p) in self.players.iter() {
+                            let _ = p.tx.send(dpkt.clone());
+                        }
+                    }
+                    ExtraCommandAction::GameRule { rule, value: Some(val) } => {
+                        let _ = self.world.gamerules.set_from_str(&rule, &val);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match commands::parse_command(trimmed, origin) {
+                CommandAction::SetBlock { pos: bpos, state } => {
+                    if self.world.set_block_and_relight_in(dim, bpos, state).is_some() {
+                        let mut changes = vec![(bpos, state)];
+                        {
+                            let mut dw = self.world.as_dim_world(dim);
+                            changes.extend(propagate_neighbor_updates_ex(
+                                &mut dw,
+                                &mut self.dim_schedulers[dim_index(dim)],
+                                now,
+                                &[bpos],
+                                dim == DimensionId::Nether,
+                            ));
+                        }
+                        self.broadcast_block_changes_in(dim, &changes);
+                    }
+                }
+                CommandAction::SetTime(ticks) => {
+                    self.world.day_time = ticks;
+                    let tpkt = encode_play_set_time(
+                        self.world.game_time,
+                        &[(self.overworld_clock_id, ticks, 0.0, 1.0)],
+                    );
+                    for (_, p) in self.players.iter() {
+                        let _ = p.tx.send(tpkt.clone());
+                    }
+                }
+                CommandAction::Summon { entity_type, pos: spos } => {
+                    let eid = self.alloc_entity_id();
+                    if let Some(ent) = WorldEntity::spawn_mob(eid, &entity_type, spos) {
+                        self.spawn_world_entity_in(dim, ent);
+                    }
+                }
+                CommandAction::Reply(msg) => {
+                    if let Ok(pkt) = encode_play_system_chat(&format!("[@] {msg}"), false) {
+                        for (_, p) in self.players.iter() {
+                            let _ = p.tx.send(pkt.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn set_player_gamemode(&mut self, handle: PlayerHandle, gm: i32, announce: bool) {
@@ -2904,6 +3031,9 @@ impl SimState {
             self.award_player_advancements(ph, |adv| adv.check_brewed_potion());
         }
 
+        // 5b-cmd. Execute any newly-powered or repeating command blocks across all dimensions
+        self.tick_command_blocks(now);
+
         // 5b. Tick Jukeboxes & Beacon pyramids (every 80 ticks aura pulse + sky check)
         let beacon_pulses = self.world.tick_jukeboxes_and_beacons();
         let mut beacon_effects: Vec<(PlayerHandle, &'static str, i32, i32)> = Vec::new();
@@ -4072,6 +4202,14 @@ impl SimState {
                     ));
                 }
                 let sid = p.inventory.next_state_id();
+                if p.inventory.slots[0] != before_out {
+                    let _ = p.tx.send(encode_play_container_set_slot(
+                        0,
+                        sid,
+                        0,
+                        &p.inventory.slots[0],
+                    ));
+                }
                 let _ = p.tx.send(encode_play_container_set_content(
                     0,
                     sid,
@@ -5069,6 +5207,8 @@ impl SimState {
         );
         let hashed_seed = self.world.hashed_seed;
         let dim_type = self.overworld_dim_id;
+        let respawn_is_flat = self.is_flat_dim(DimensionId::Overworld);
+        let respawn_sea_level = self.sea_level_for(DimensionId::Overworld);
 
         if let Some(p) = self.players.get_mut(handle) {
             if p.dimension != DimensionId::Overworld {
@@ -5098,10 +5238,10 @@ impl SimState {
                 game_type: p.gamemode,
                 previous_game_type: Some(p.gamemode),
                 is_debug: false,
-                is_flat: false,
+                is_flat: respawn_is_flat,
                 last_death_location: p.last_death.clone(),
                 portal_cooldown: 0,
-                sea_level: 63,
+                sea_level: respawn_sea_level,
                 data_to_keep: 0,
             };
             let _ = p.tx.send(respawn.encode());
@@ -5313,6 +5453,8 @@ impl SimState {
             .filter(|f| !f.dragon_killed && target == DimensionId::End)
             .map(|f| (self.dragon_boss_uuid, f.boss_progress()));
         let dragon_uuid = self.dragon_boss_uuid;
+        let target_is_flat = self.is_flat_dim(target);
+        let target_sea_level = self.sea_level_for(target);
 
         let mut init_target_chunks: Vec<ChunkPos> = Vec::new();
         if let Some(p) = self.players.get_mut(handle) {
@@ -5338,10 +5480,10 @@ impl SimState {
                 game_type: p.gamemode,
                 previous_game_type: Some(p.gamemode),
                 is_debug: false,
-                is_flat: false,
+                is_flat: target_is_flat,
                 last_death_location: p.last_death.clone(),
                 portal_cooldown: p.portal_cooldown as i32,
-                sea_level: target.sea_level(),
+                sea_level: target_sea_level,
                 data_to_keep: 3, // KEEP_ALL_DATA
             };
             let _ = p.tx.send(respawn.encode());
@@ -6380,7 +6522,11 @@ fn process_event(
                 is_flat: ctx.config.generator_type == "flat",
                 last_death_location: None,
                 portal_cooldown: 0,
-                sea_level: dimension.sea_level(),
+                sea_level: if ctx.config.generator_type == "flat" && dimension == DimensionId::Overworld {
+                    -63
+                } else {
+                    dimension.sea_level()
+                },
                 online_mode: ctx.config.online_mode,
                 enforces_secure_chat: false,
             };
@@ -6426,6 +6572,12 @@ fn process_event(
                 15,
             ));
             SimState::send_recipe_book_init(&tx, RecipeBookSettingsWire::default());
+            let advancements = PlayerAdvancements::load(sim.world.world_dir(), profile.uuid);
+            let adv_sync = advancements.encode_sync_packet_with_trees(&ctx.advancement_trees, true, false);
+            if !adv_sync.is_empty() {
+                let _ = tx.send(adv_sync);
+            }
+            let _ = tx.send(encode_play_select_advancements_tab(Some("minecraft:story/root")));
             if dimension == DimensionId::End {
                 sim.send_end_boss_entities(&tx);
             }
@@ -6575,12 +6727,6 @@ fn process_event(
                 }
             }
 
-            let advancements = PlayerAdvancements::load(sim.world.world_dir(), profile.uuid);
-            let adv_sync = advancements.encode_sync_packet_with_trees(&ctx.advancement_trees, true, false);
-            if !adv_sync.is_empty() {
-                let _ = tx.send(adv_sync);
-            }
-            let _ = tx.send(encode_play_select_advancements_tab(Some("minecraft:story/root")));
             if let Ok(tab_pkt) = encode_play_tab_list("SiliconMC 26.3", "Powered by Rust") {
                 let _ = tx.send(tab_pkt);
             }
@@ -6636,6 +6782,7 @@ fn process_event(
                 air_ticks: 300,
                 fire_ticks: 0,
                 recipe_book_settings: RecipeBookSettingsWire::default(),
+                seen_recipes: HashSet::new(),
                 bundle_selections: HashMap::new(),
                 center_chunk,
                 loaded_chunks,
@@ -8834,6 +8981,72 @@ fn process_event(
                             }
                         }
                     }
+                    CommandAction::Execute { dim, subcommand } => {
+                        let target_dim = dim
+                            .as_deref()
+                            .and_then(DimensionId::from_name)
+                            .unwrap_or(pdim);
+                        let sub_action = commands::parse_command(&subcommand, sender_pos);
+                        match sub_action {
+                            CommandAction::Teleport { target, pos: dest } => {
+                                let targets = sim.resolve_target_players(handle, target.as_deref());
+                                for th in targets {
+                                    let cur_dim = sim.players.get(th).map(|p| p.dimension);
+                                    if cur_dim.is_some() && cur_dim != Some(target_dim) {
+                                        sim.switch_dimension(th, target_dim);
+                                    }
+                                    if let Some(p) = sim.players.get_mut(th) {
+                                        p.pos = dest;
+                                        let tp_id = p.next_teleport_id;
+                                        p.next_teleport_id += 1;
+                                        let _ = p.tx.send(encode_play_player_position(
+                                            tp_id,
+                                            dest,
+                                            Vec3::ZERO,
+                                            p.yaw,
+                                            p.pitch,
+                                            0,
+                                        ));
+                                        stream_chunks_for_player(p, &mut sim.dim_tickets);
+                                        if th == handle && target_dim == pdim {
+                                            moved = Some((p.entity_id, p.pos, p.yaw, p.pitch, p.on_ground));
+                                        }
+                                    }
+                                }
+                            }
+                            CommandAction::SetBlock { pos, state } => {
+                                if sim.world.set_block_and_relight_in(target_dim, pos, state).is_some() {
+                                    let gt = sim.world.game_time as u64;
+                                    let mut ch = vec![(pos, state)];
+                                    ch.extend(propagate_neighbor_updates_ex(
+                                        &mut sim.world.as_dim_world(target_dim),
+                                        &mut sim.dim_schedulers[dim_index(target_dim)],
+                                        gt,
+                                        &[pos],
+                                        target_dim == DimensionId::Nether,
+                                    ));
+                                    sim.broadcast_block_changes_in(target_dim, &ch);
+                                }
+                            }
+                            _ => {
+                                if let Some(extra) = parse_extra_command(&subcommand, sender_pos) {
+                                    let msg = sim.execute_extra_command(handle, extra);
+                                    if let Some(p) = sim.players.get(handle) {
+                                        if let Ok(pkt) = encode_play_system_chat(&msg, false) {
+                                            let _ = p.tx.send(pkt);
+                                        }
+                                    }
+                                } else {
+                                    let (msg, _) = sim.execute_admin_or_console(&subcommand, ctx, stop_signal);
+                                    if let Some(p) = sim.players.get(handle) {
+                                        if let Ok(pkt) = encode_play_system_chat(&msg, false) {
+                                            let _ = p.tx.send(pkt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     CommandAction::StopServer => {
                         sim.save_all_players();
                         let _ = sim.world.save_dirty_chunks();
@@ -9379,7 +9592,11 @@ fn process_event(
                     s.filtering = is_filtering;
                 }
             }
-            PlayExtra3Serverbound::RecipeBookSeenRecipe { .. } => {}
+            PlayExtra3Serverbound::RecipeBookSeenRecipe { recipe_id } => {
+                if let Some(p) = sim.players.get_mut(handle) {
+                    p.seen_recipes.insert(recipe_id);
+                }
+            }
             PlayExtra3Serverbound::PlaceRecipe {
                 container_id,
                 recipe_id,

@@ -1408,6 +1408,11 @@ impl ClientCommandAction {
 pub enum PlayServerbound {
     AcceptTeleportation {
         id: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
     },
     KeepAlive {
         id: i64,
@@ -1509,7 +1514,14 @@ impl PlayServerbound {
         let mut r = PacketReader::new(bytes);
         let id = r.read_varint()?;
         if id == packet_ids::play::serverbound::ACCEPT_TELEPORTATION {
-            Ok(Self::AcceptTeleportation { id: r.read_varint()? })
+            Ok(Self::AcceptTeleportation {
+                id: r.read_varint()?,
+                x: r.read_f64()?,
+                y: r.read_f64()?,
+                z: r.read_f64()?,
+                yaw: r.read_f32()?,
+                pitch: r.read_f32()?,
+            })
         } else if id == packet_ids::play::serverbound::KEEP_ALIVE {
             Ok(Self::KeepAlive { id: r.read_i64()? })
         } else if id == packet_ids::play::serverbound::MOVE_PLAYER_POS {
@@ -1690,6 +1702,21 @@ impl PlayServerbound {
             Ok(Self::Other(id))
         }
     }
+}
+
+pub fn encode_serverbound_accept_teleportation(
+    id: i32,
+    pos: Vec3,
+    yaw: f32,
+    pitch: f32,
+) -> Vec<u8> {
+    let mut w = PacketWriter::new();
+    w.write_varint(packet_ids::play::serverbound::ACCEPT_TELEPORTATION);
+    w.write_varint(id);
+    w.write_vec3(pos);
+    w.write_f32(yaw);
+    w.write_f32(pitch);
+    w.into_bytes()
 }
 
 pub fn encode_serverbound_player_action(
@@ -2125,6 +2152,20 @@ mod tests {
         );
 
         // 7. Phase 3 Play (Serverbound)
+        let acc = encode_serverbound_accept_teleportation(1, Vec3::new(0.5, -60.0, 0.5), 90.0, 0.0);
+        assert_oracle_roundtrip("play", "serverbound", "minecraft:accept_teleportation", &acc);
+        assert_eq!(
+            PlayServerbound::decode(&acc).unwrap(),
+            PlayServerbound::AcceptTeleportation {
+                id: 1,
+                x: 0.5,
+                y: -60.0,
+                z: 0.5,
+                yaw: 90.0,
+                pitch: 0.0,
+            }
+        );
+
         let pa = encode_serverbound_player_action(
             PlayerActionType::StartDestroyBlock,
             BlockPos::new(1, -61, 2),

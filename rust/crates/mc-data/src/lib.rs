@@ -115,6 +115,47 @@ pub fn lookup_block_state_from_nbt(entry: &NbtCompound) -> Option<BlockStateId> 
         .or_else(|| default_state_id(name))
 }
 
+/// Parse `"minecraft:lever[face=floor]"` or `"minecraft:stone"` into its exact 26.3 `BlockStateId`.
+pub fn parse_block_state_spec(spec: &str) -> Option<BlockStateId> {
+    let trimmed = spec.trim();
+    let Some((raw_name, raw_props)) = trimmed.split_once('[') else {
+        return default_state_id(trimmed);
+    };
+    let name = raw_name.trim();
+    let def = default_state_id(name)?;
+    let props_part = raw_props.strip_suffix(']').unwrap_or(raw_props).trim();
+    if props_part.is_empty() {
+        return Some(def);
+    }
+    let mut merged: BTreeMap<String, String> = BTreeMap::new();
+    let def_props = BLOCK_STATE_NBT_PROPS.get(def.0 as usize).copied().unwrap_or("");
+    for pair in def_props.split(',').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            merged.insert(k.to_string(), v.to_string());
+        }
+    }
+    for pair in props_part.split(',').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            merged.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    let mut key = String::with_capacity(name.len() + 32);
+    key.push_str(name);
+    key.push('|');
+    for (idx, (k, v)) in merged.iter().enumerate() {
+        if idx > 0 {
+            key.push(',');
+        }
+        key.push_str(k);
+        key.push('=');
+        key.push_str(v);
+    }
+    BLOCK_STATE_BY_KEY
+        .binary_search_by_key(&key.as_str(), |(k, _)| *k)
+        .ok()
+        .map(|i| BlockStateId(BLOCK_STATE_BY_KEY[i].1))
+}
+
 pub fn static_registry_protocol_id(registry: &str, entry: &str) -> Option<i32> {
     let reg_idx = STATIC_REGISTRIES
         .binary_search_by_key(&registry, |(n, _)| *n)

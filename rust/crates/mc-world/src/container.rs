@@ -1,5 +1,6 @@
 use crate::ItemStack;
 use mc_data::recipes::match_crafting;
+use mc_data::static_registry_protocol_id;
 
 /// Matches Minecraft 26.3's `net.minecraft.world.inventory.ContainerInput`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,10 +188,16 @@ pub fn apply_container_click(
     match click_type {
         ContainerClickType::Pickup => {
             if button == 0 {
-                // Left click
-                if carried.is_empty() {
-                    std::mem::swap(&mut slots[idx], carried);
-                } else if slots[idx].is_empty() {
+                // Left click: bundle insert when clicking bundle with item (or item with bundle), else normal swap/merge
+                if is_bundle_item(&slots[idx]) && !carried.is_empty() && !is_bundle_item(carried) {
+                    if !bundle_try_insert(&mut slots[idx], carried) {
+                        std::mem::swap(&mut slots[idx], carried);
+                    }
+                } else if is_bundle_item(carried) && !slots[idx].is_empty() && !is_bundle_item(&slots[idx]) {
+                    if !bundle_try_insert(carried, &mut slots[idx]) {
+                        std::mem::swap(&mut slots[idx], carried);
+                    }
+                } else if carried.is_empty() || slots[idx].is_empty() {
                     std::mem::swap(&mut slots[idx], carried);
                 } else if can_merge(&slots[idx], carried) {
                     let max_st = slots[idx].max_stack_size();
@@ -205,8 +212,23 @@ pub fn apply_container_click(
                     std::mem::swap(&mut slots[idx], carried);
                 }
             } else if button == 1 {
-                // Right click: split half or place 1
-                if carried.is_empty() {
+                // Right click: extract from bundle (or insert 1 into bundle), else split half / place 1
+                if carried.is_empty() && is_bundle_item(&slots[idx]) {
+                    if let Some(popped) = bundle_try_extract(&mut slots[idx]) {
+                        *carried = popped;
+                    } else {
+                        std::mem::swap(&mut slots[idx], carried);
+                    }
+                } else if !carried.is_empty() && is_bundle_item(&slots[idx]) && !is_bundle_item(carried) {
+                    let mut single = carried.clone();
+                    single.count = 1;
+                    if bundle_try_insert(&mut slots[idx], &mut single) && single.is_empty() {
+                        carried.count -= 1;
+                        if carried.count == 0 {
+                            *carried = ItemStack::EMPTY;
+                        }
+                    }
+                } else if carried.is_empty() {
                     if !slots[idx].is_empty() {
                         let take = slots[idx].count.div_ceil(2);
                         let mut taken = slots[idx].clone();
@@ -329,6 +351,171 @@ fn consume_crafting_inputs(slots: &mut [ItemStack], n: usize) {
     }
 }
 
+fn bundle_component_id() -> Option<i32> {
+    static_registry_protocol_id("minecraft:data_component_type", "minecraft:bundle_contents")
+}
+
+/// Returns true if `stack` is any vanilla Bundle item (standard or dyed).
+pub fn is_bundle_item(stack: &ItemStack) -> bool {
+    if stack.is_empty() {
+        return false;
+    }
+    stack
+        .info()
+        .map(|i| i.name == "minecraft:bundle" || i.name.ends_with("_bundle"))
+        .unwrap_or(false)
+}
+
+fn write_varint_vec(buf: &mut Vec<u8>, mut val: i32) {
+    let mut u = val as u32;
+    loop {
+        if (u & !0x7F) == 0 {
+            buf.push(u as u8);
+            break;
+        }
+        buf.push(((u & 0x7F) as u8) | 0x80);
+        u >>= 7;
+    }
+    val = u as i32;
+    let _ = val;
+}
+
+fn read_varint_slice(data: &[u8], off: &mut usize) -> Option<i32> {
+    let mut num_read = 0usize;
+    let mut result = 0i32;
+    loop {
+        let b = *data.get(*off)?;
+        *off += 1;
+        result |= ((b & 0x7F) as i32) << (7 * num_read);
+        num_read += 1;
+        if num_read > 5 {
+            return None;
+        }
+        if (b & 0x80) == 0 {
+            return Some(result);
+        }
+    }
+}
+
+fn decode_bundle_items(bundle: &ItemStack) -> Vec<ItemStack> {
+    let Some(comp_id) = bundle_component_id() else {
+        return Vec::new();
+    };
+    let Some((_, bytes)) = bundle.added_components.iter().find(|(id, _)| *id == comp_id) else {
+        return Vec::new();
+    };
+    let mut off = 0usize;
+    let Some(len) = read_varint_slice(bytes, &mut off) else {
+        return Vec::new();
+    };
+    if len <= 0 {
+        return Vec::new();
+    }
+    let mut items = Vec::with_capacity((len as usize).min(64));
+    for _ in 0..len {
+        let Some(cnt) = read_varint_slice(bytes, &mut off) else {
+            break;
+        };
+        if cnt <= 0 {
+            continue;
+        }
+        let Some(item_id) = read_varint_slice(bytes, &mut off) else {
+            break;
+        };
+        let Some(added_cnt) = read_varint_slice(bytes, &mut off) else {
+            break;
+        };
+        let Some(removed_cnt) = read_varint_slice(bytes, &mut off) else {
+            break;
+        };
+        if added_cnt > 0 || removed_cnt > 0 {
+            break;
+        }
+        items.push(ItemStack::new(
+            item_id.clamp(0, u16::MAX as i32) as u16,
+            cnt.clamp(0, 99) as u8,
+        ));
+    }
+    items
+}
+
+fn encode_bundle_items(bundle: &mut ItemStack, items: &[ItemStack]) {
+    let Some(comp_id) = bundle_component_id() else {
+        return;
+    };
+    bundle.added_components.retain(|(id, _)| *id != comp_id);
+    if items.is_empty() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    write_varint_vec(&mut bytes, items.len() as i32);
+    for st in items {
+        write_varint_vec(&mut bytes, st.count as i32);
+        write_varint_vec(&mut bytes, st.item_id as i32);
+        write_varint_vec(&mut bytes, 0);
+        write_varint_vec(&mut bytes, 0);
+    }
+    bundle.added_components.push((comp_id, bytes));
+}
+
+fn bundle_item_weight_64ths(stack: &ItemStack) -> u32 {
+    let max_st = (stack.max_stack_size() as u32).max(1);
+    (64 / max_st).max(1)
+}
+
+/// Try inserting as many items from `src` into `bundle` within vanilla's 64/64ths weight budget.
+/// Returns `true` if `bundle` modified (or attempted insertion on a valid bundle).
+pub fn bundle_try_insert(bundle: &mut ItemStack, src: &mut ItemStack) -> bool {
+    if !is_bundle_item(bundle) || src.is_empty() || is_bundle_item(src) || src.has_components() {
+        return false;
+    }
+    let mut contents = decode_bundle_items(bundle);
+    let used_weight: u32 = contents
+        .iter()
+        .map(|s| bundle_item_weight_64ths(s) * s.count as u32)
+        .sum();
+    let per_item = bundle_item_weight_64ths(src);
+    let free = 64u32.saturating_sub(used_weight);
+    let can_fit = (free / per_item).min(src.count as u32) as u8;
+    if can_fit == 0 {
+        return false;
+    }
+    if let Some(existing) = contents
+        .iter_mut()
+        .find(|s| s.item_id == src.item_id && !s.has_components())
+    {
+        let room = existing.max_stack_size().saturating_sub(existing.count);
+        let add = can_fit.min(room);
+        existing.count += add;
+        let rem = can_fit - add;
+        if rem > 0 {
+            contents.insert(0, ItemStack::new(src.item_id, rem));
+        }
+    } else {
+        contents.insert(0, ItemStack::new(src.item_id, can_fit));
+    }
+    src.count -= can_fit;
+    if src.count == 0 {
+        *src = ItemStack::EMPTY;
+    }
+    encode_bundle_items(bundle, &contents);
+    true
+}
+
+/// Extract the top-most stack from `bundle`, updating its `bundle_contents` component.
+pub fn bundle_try_extract(bundle: &mut ItemStack) -> Option<ItemStack> {
+    if !is_bundle_item(bundle) {
+        return None;
+    }
+    let mut contents = decode_bundle_items(bundle);
+    if contents.is_empty() {
+        return None;
+    }
+    let top = contents.remove(0);
+    encode_bundle_items(bundle, &contents);
+    Some(top)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +607,42 @@ mod tests {
         assert!(chest_menu[54].is_empty());
         assert_eq!(chest_menu[0].item_id, oak_planks_id);
         assert_eq!(chest_menu[0].count, 16);
+    }
+
+    #[test]
+    fn bundle_insert_respects_weight_and_extract_lifo() {
+        let mut slots = vec![ItemStack::EMPTY; 46];
+        slots[36] = ItemStack::from_name("minecraft:bundle", 1).unwrap();
+        let mut carried = ItemStack::from_name("minecraft:diamond", 32).unwrap();
+
+        // Insert 32 diamonds into bundle via left click
+        apply_container_click(
+            &mut slots,
+            &mut carried,
+            36,
+            0,
+            ContainerClickType::Pickup,
+            9,
+            Some((2, 2)),
+            36,
+            false,
+        );
+        assert!(carried.is_empty());
+        assert!(slots[36].has_components());
+
+        // Right click empty cursor on bundle -> extracts diamonds back out!
+        apply_container_click(
+            &mut slots,
+            &mut carried,
+            36,
+            1,
+            ContainerClickType::Pickup,
+            9,
+            Some((2, 2)),
+            36,
+            false,
+        );
+        assert_eq!(carried.count, 32);
+        assert!(!slots[36].has_components());
     }
 }

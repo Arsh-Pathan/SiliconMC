@@ -241,6 +241,10 @@ impl WorldStore {
         &self.world_dir
     }
 
+    pub fn is_flat(&self) -> bool {
+        self.generator.is_none()
+    }
+
     fn read_level_dat(
         path: &Path,
         gamerules: &mut crate::gamerules::GameRuleStore,
@@ -1061,6 +1065,66 @@ impl WorldStore {
             }
         }
         modified
+    }
+
+    /// Evaluate all loaded command block entities across all dimensions and return commands that should execute this tick.
+    pub fn collect_due_command_blocks_all_dims(&mut self) -> Vec<(DimensionId, BlockPos, String)> {
+        let cmd_positions: Vec<(DimensionId, BlockPos)> = [
+            (DimensionId::Overworld, &self.chunks),
+            (DimensionId::Nether, &self.nether_chunks),
+            (DimensionId::End, &self.end_chunks),
+        ]
+        .into_iter()
+        .flat_map(|(dim, map)| {
+            map.values().flat_map(move |c| {
+                c.block_entities.iter().filter_map(move |(&pos, be)| {
+                    if let BlockEntityKind::Raw { id, .. } = &be.kind {
+                        if id == "minecraft:command_block" {
+                            return Some((dim, pos));
+                        }
+                    }
+                    None
+                })
+            })
+        })
+        .collect();
+
+        let mut to_run = Vec::new();
+        for (dim, pos) in cmd_positions {
+            let bname = self.get_block_in(dim, pos).block_name();
+            if !matches!(
+                bname,
+                "minecraft:command_block"
+                    | "minecraft:repeating_command_block"
+                    | "minecraft:chain_command_block"
+            ) {
+                continue;
+            }
+            let sig = {
+                let mut dw = self.as_dim_world(dim);
+                best_neighbor_signal(&mut dw, pos) > 0
+            };
+            let is_repeat = bname == "minecraft:repeating_command_block";
+            let Some(be) = self.get_block_entity_mut_in(dim, pos) else {
+                continue;
+            };
+            let BlockEntityKind::Raw { nbt, .. } = &mut be.kind else {
+                continue;
+            };
+            let cmd = match nbt.get("Command") {
+                Some(mc_nbt::NbtTag::String(s)) if !s.trim().is_empty() => s.clone(),
+                _ => continue,
+            };
+            let auto_mode = matches!(nbt.get("auto"), Some(mc_nbt::NbtTag::Byte(1)));
+            let was_powered = matches!(nbt.get("powered"), Some(mc_nbt::NbtTag::Byte(1)));
+            let active = sig || auto_mode;
+            let should_fire = if is_repeat { active } else { active && !was_powered };
+            nbt.insert("powered", mc_nbt::NbtTag::Byte(i8::from(sig)));
+            if should_fire {
+                to_run.push((dim, pos, cmd));
+            }
+        }
+        to_run
     }
 
     fn save_dim_dirty(

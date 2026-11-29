@@ -1,5 +1,4 @@
 use mc_data::BlockStateId;
-use mc_data::default_state_id;
 use mc_data::items::item_by_name;
 use mc_math::{BlockPos, Vec3};
 use mc_proto::{CommandArgType, CommandNodeEntry, encode_play_commands};
@@ -33,7 +32,7 @@ pub fn build_commands_packet() -> Vec<u8> {
     //     23: arg "pos" (minecraft:vec3 = 10), executable
     // 24: literal "kill", executable
     let nodes = vec![
-        CommandNodeEntry::root(vec![1, 3, 5, 8, 11, 15, 16, 17, 18, 19, 20, 21, 24, 25, 27, 29, 31, 33, 35, 37, 40, 42, 44]),
+        CommandNodeEntry::root(vec![1, 3, 5, 8, 11, 15, 16, 17, 18, 19, 20, 21, 24, 25, 27, 29, 31, 33, 35, 37, 40, 42, 44, 46]),
         CommandNodeEntry::literal("gamemode", false, vec![2]),
         CommandNodeEntry::argument("gamemode", CommandArgType::GameMode, true, vec![]),
         CommandNodeEntry::literal("tp", false, vec![4]),
@@ -86,6 +85,8 @@ pub fn build_commands_packet() -> Vec<u8> {
         CommandNodeEntry::literal("xp", false, vec![43]),
         CommandNodeEntry::argument("args", CommandArgType::GreedyPhrase, true, vec![]),
         CommandNodeEntry::literal("effect", false, vec![45]),
+        CommandNodeEntry::argument("args", CommandArgType::GreedyPhrase, true, vec![]),
+        CommandNodeEntry::literal("execute", false, vec![47]),
         CommandNodeEntry::argument("args", CommandArgType::GreedyPhrase, true, vec![]),
     ];
     let mut nodes = nodes;
@@ -179,6 +180,10 @@ pub enum CommandAction {
     },
     EffectClear {
         target: Option<String>,
+    },
+    Execute {
+        dim: Option<String>,
+        subcommand: String,
     },
     StopServer,
 }
@@ -571,7 +576,7 @@ pub fn parse_command(raw: &str, sender_pos: Vec3) -> CommandAction {
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return CommandAction::Reply(e),
             };
             let block_id = normalize_mc_id(parts[4]);
-            match default_state_id(&block_id) {
+            match mc_data::parse_block_state_spec(&block_id) {
                 Some(state) => CommandAction::SetBlock { pos, state },
                 None => CommandAction::Reply(format!("Unknown block: {block_id}")),
             }
@@ -630,6 +635,39 @@ pub fn parse_command(raw: &str, sender_pos: Vec3) -> CommandAction {
                 }
                 other => CommandAction::Reply(format!("Unknown /time subcommand: {other}")),
             }
+        }
+        "execute" => {
+            let mut idx = 1;
+            let mut dim: Option<String> = None;
+            let mut run_idx: Option<usize> = None;
+            while idx < parts.len() {
+                match parts[idx].to_ascii_lowercase().as_str() {
+                    "run" => {
+                        run_idx = Some(idx + 1);
+                        break;
+                    }
+                    "in" if idx + 1 < parts.len() => {
+                        dim = Some(normalize_mc_id(parts[idx + 1]));
+                        idx += 2;
+                    }
+                    "as" | "at" if idx + 1 < parts.len() => {
+                        idx += 2;
+                    }
+                    "positioned" if idx + 3 < parts.len() => {
+                        idx += 4;
+                    }
+                    _ => idx += 1,
+                }
+            }
+            if let Some(start) = run_idx {
+                if start < parts.len() {
+                    return CommandAction::Execute {
+                        dim,
+                        subcommand: parts[start..].join(" "),
+                    };
+                }
+            }
+            CommandAction::Reply("Usage: /execute [in <dimension>] run <command>".into())
         }
         other => CommandAction::Reply(format!("Unknown command '/{other}'. Try /help")),
     }

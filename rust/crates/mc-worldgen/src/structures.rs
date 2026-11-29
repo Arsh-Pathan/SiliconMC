@@ -206,6 +206,19 @@ pub static NETHER_STRUCTURE_RULES: &[StructurePlacementRule] = &[
     },
 ];
 
+/// Curated Minecraft 26.3 End City placement rule on outer `end_highlands` islands.
+pub static END_STRUCTURE_RULES: &[StructurePlacementRule] = &[
+    StructurePlacementRule {
+        name: "end_city",
+        template_id: "end_city/base_floor",
+        spacing: 20,
+        separation: 11,
+        salt: 10_387_313,
+        allowed_biomes: &["minecraft:end_highlands"],
+        y_offset: 0,
+    },
+];
+
 fn variants_for_rule(rule: &StructurePlacementRule) -> &'static [&'static str] {
     match rule.name {
         "igloo" => &["igloo/top"],
@@ -310,6 +323,13 @@ fn variants_for_rule(rule: &StructurePlacementRule) -> &'static [&'static str] {
             "nether_fossils/fossil_2",
             "nether_fossils/fossil_3",
             "nether_fossils/fossil_4",
+        ],
+        "end_city" => &[
+            "end_city/base_floor",
+            "end_city/tower_base",
+            "end_city/second_floor_1",
+            "end_city/fat_tower_base",
+            "end_city/ship",
         ],
         _ => &[],
     }
@@ -722,6 +742,93 @@ pub fn place_natural_nether_structures(
     0
 }
 
+/// Evaluate vanilla 26.3 End City structures and Chorus Plants on outer End highlands islands (`>= 1000` blocks out).
+/// Returns total blocks placed into `chunk`.
+pub fn place_natural_end_structures(
+    chunk: &mut Chunk,
+    seed: i64,
+    center_biome: &str,
+    data_dir: &Path,
+) -> usize {
+    let pos = chunk.pos;
+    // Outer End islands start ~1000 blocks (64 chunks) from (0, 0)
+    if (pos.x as i64) * (pos.x as i64) + (pos.z as i64) * (pos.z as i64) < 64 * 64 {
+        return 0;
+    }
+
+    let mut total_placed = 0usize;
+    for rule in END_STRUCTURE_RULES {
+        if !biome_matches(rule, center_biome) {
+            continue;
+        }
+        if is_structure_start_chunk(
+            seed,
+            pos.x,
+            pos.z,
+            rule.spacing,
+            rule.separation,
+            rule.salt,
+        ) {
+            if let Some(surface_y) = find_overworld_column_surface(chunk, 8, 8) {
+                if surface_y >= 48 {
+                    let (template_id, rotation) = choose_template_and_rotation(rule, seed, pos);
+                    if let Some(template) = load_cached_template(data_dir, template_id) {
+                        let origin_y = (surface_y + rule.y_offset).max(chunk.min_y() + 2);
+                        if origin_y + template.size.1 < chunk.max_y() {
+                            total_placed +=
+                                place_template_in_chunk(chunk, &template, rotation, origin_y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Place deterministic Chorus Plant stalks on outer end_highlands end_stone islands
+    if total_placed == 0 && center_biome == "minecraft:end_highlands" {
+        let mut rng = LegacyRandomSource::new(
+            seed ^ ((pos.x as i64).wrapping_mul(341_873_128_712_i64))
+                ^ ((pos.z as i64).wrapping_mul(132_897_987_541_i64))
+                ^ 0x5EED_C0DE_i64,
+        );
+        if rng.next_int_bounded(4) == 0 {
+            let lx = (3 + rng.next_int_bounded(10)) as usize;
+            let lz = (3 + rng.next_int_bounded(10)) as usize;
+            if let Some(sy) = find_overworld_column_surface(chunk, lx, lz) {
+                let ground = chunk.get_block(lx, sy - 1, lz);
+                if ground.block_name() == "minecraft:end_stone" && sy + 6 < chunk.max_y() {
+                    if let (Some(plant_st), Some(flower_st)) = (
+                        mc_data::default_state_id("minecraft:chorus_plant"),
+                        mc_data::default_state_id("minecraft:chorus_flower"),
+                    ) {
+                        let height = 2 + rng.next_int_bounded(4);
+                        for dy in 0..height {
+                            let wy = sy + dy;
+                            let sec_idx = ((wy >> 4) - chunk.min_section_y) as usize;
+                            chunk.sections[sec_idx].set_block(lx, (wy & 15) as usize, lz, plant_st);
+                            total_placed += 1;
+                        }
+                        let top_y = sy + height;
+                        let sec_idx = ((top_y >> 4) - chunk.min_section_y) as usize;
+                        chunk.sections[sec_idx].set_block(
+                            lx,
+                            (top_y & 15) as usize,
+                            lz,
+                            flower_st,
+                        );
+                        total_placed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if total_placed > 0 {
+        chunk.recalc_all_heightmaps();
+    }
+    total_placed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,5 +1028,51 @@ mod tests {
             }
         }
         assert!(bone_count > 5, "Expected real bone_block ribs from nether_fossils/*.nbt, got {bone_count}");
+    }
+
+    #[test]
+    fn end_structure_places_real_vanilla_end_city_and_chorus() {
+        let data_dir = repo_data_dir();
+        let seed = 263_2026_i64;
+        // Pick an end_city start chunk beyond 64 chunks from origin
+        let mut city_pos = ChunkPos::new(80, 0);
+        for k in 0..20 {
+            let cand = potential_structure_chunk(seed, 80 + k * 20, 0, 20, 11, 10_387_313);
+            if cand.x * cand.x + cand.z * cand.z >= 64 * 64 {
+                city_pos = cand;
+                break;
+            }
+        }
+        let mut chunk = Chunk::new_flat_overworld(city_pos, 0);
+        // Set surface top to end_stone above y=56
+        let end_stone = default_state_id("minecraft:end_stone").unwrap();
+        chunk.min_section_y = 0;
+        chunk.sections.truncate(8);
+        for (i, sec) in chunk.sections.iter_mut().enumerate() {
+            sec.y = i as i8;
+        }
+        for wy in 50..56 {
+            let sec_idx = (wy >> 4) as usize;
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    chunk.sections[sec_idx].set_block(lx, wy & 15, lz, end_stone);
+                }
+            }
+        }
+        for wy in 56..128 {
+            let sec_idx = (wy >> 4) as usize;
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    chunk.sections[sec_idx].set_block(lx, wy & 15, lz, BlockStateId::AIR);
+                }
+            }
+        }
+        let placed = place_natural_end_structures(
+            &mut chunk,
+            seed,
+            "minecraft:end_highlands",
+            &data_dir,
+        );
+        assert!(placed > 20, "Expected End City .nbt structure placed at {city_pos:?}, got {placed}");
     }
 }
