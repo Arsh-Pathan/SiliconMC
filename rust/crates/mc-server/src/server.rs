@@ -644,6 +644,208 @@ impl SimState {
         &mut self.dim_tickets[dim_index(dim)]
     }
 
+    fn set_player_gamemode(&mut self, handle: PlayerHandle, gm: i32, announce: bool) {
+        let gm = gm.clamp(0, 3);
+        if let Some(p) = self.players.get_mut(handle) {
+            p.gamemode = gm;
+            if gm == 3 {
+                p.is_flying = true;
+                p.fall_distance = 0.0;
+            } else if gm == 0 || gm == 2 {
+                p.is_flying = false;
+            }
+            let _ = p.tx.send(encode_play_game_event(3, gm as f32));
+            let _ = p.tx.send(abilities_packet_for_gamemode(gm));
+            if announce {
+                let label = match gm {
+                    0 => "Survival",
+                    1 => "Creative",
+                    2 => "Adventure",
+                    3 => "Spectator",
+                    _ => "Unknown",
+                };
+                if let Ok(pkt) = encode_play_system_chat(
+                    &format!("Set own game mode to {label} Mode"),
+                    false,
+                ) {
+                    let _ = p.tx.send(pkt);
+                }
+            }
+        }
+    }
+
+    fn spectate_teleport(&mut self, handle: PlayerHandle, dest_dim: DimensionId, target_pos: Vec3) {
+        let cur = self
+            .players
+            .get(handle)
+            .filter(|p| p.gamemode == 3)
+            .map(|p| p.dimension);
+        let Some(cur_dim) = cur else {
+            return;
+        };
+        if cur_dim != dest_dim {
+            self.switch_dimension(handle, dest_dim);
+        }
+        if let Some(p) = self.players.get_mut(handle) {
+            p.pos = target_pos;
+            let tp_id = p.next_teleport_id;
+            p.next_teleport_id += 1;
+            let _ = p.tx.send(encode_play_player_position(
+                tp_id,
+                target_pos,
+                Vec3::ZERO,
+                p.yaw,
+                p.pitch,
+                0,
+            ));
+            stream_chunks_for_player(p, &mut self.dim_tickets);
+        }
+    }
+
+    fn apply_wither_damage(&mut self, w_idx: usize, dmg: f32) {
+        let weid = self.wither_bosses[w_idx].entity_id;
+        let wdim = self.entity_dim(weid);
+        let wact = self.wither_bosses[w_idx].damage(dmg, false);
+        let (wuuid, wprog) = (
+            self.wither_bosses[w_idx].boss_uuid,
+            self.wither_bosses[w_idx].boss_progress(),
+        );
+        if let WitherAction::Died { pos, xp_reward, .. } = wact {
+            self.wither_bosses.remove(w_idx);
+            let wh_opt = self
+                .entities
+                .iter()
+                .find_map(|(h, e)| if e.entity_id == weid { Some(h) } else { None });
+            if let Some(wh) = wh_opt {
+                self.remove_world_entity(wh);
+                let rm_ent = encode_play_remove_entities(&[weid]);
+                for (_, other) in self.players.iter() {
+                    if other.dimension == wdim {
+                        let _ = other.tx.send(rm_ent.clone());
+                    }
+                }
+            }
+            let rm_bar = encode_play_boss_event_remove(wuuid);
+            for (_, other) in self.players.iter() {
+                if other.dimension == wdim {
+                    let _ = other.tx.send(rm_bar.clone());
+                }
+            }
+            if let Some(star) = mc_data::items::item_by_name("minecraft:nether_star") {
+                let se = self.alloc_entity_id();
+                self.spawn_world_entity_in(
+                    wdim,
+                    WorldEntity::spawn_item(
+                        se,
+                        pos,
+                        Vec3::new(0.0, 0.2, 0.0),
+                        ItemStack::new(star.id, 1),
+                        10,
+                    ),
+                );
+            }
+            for (_, p) in self.players.iter_mut() {
+                if p.dimension == wdim {
+                    add_experience_points(&mut p.xp_level, &mut p.xp_progress, &mut p.xp_total, xp_reward);
+                    let _ = p.tx.send(encode_play_set_experience(
+                        p.xp_progress,
+                        p.xp_level,
+                        p.xp_total,
+                    ));
+                }
+            }
+        } else {
+            let bpkt = encode_play_boss_event_update_progress(wuuid, wprog);
+            for (_, other) in self.players.iter() {
+                if other.dimension == wdim {
+                    let _ = other.tx.send(bpkt.clone());
+                }
+            }
+        }
+    }
+
+    fn apply_dragon_damage(&mut self, dragon_eid: i32, dmg: f32) {
+        let Some(ref mut fight) = self.dragon_fight else {
+            return;
+        };
+        let dact = fight.damage_dragon(dmg);
+        let dprog = fight.boss_progress();
+        let duuid = self.dragon_boss_uuid;
+        if let DragonAction::Defeated {
+            xp_reward,
+            exit_portal_blocks,
+            ..
+        } = dact
+        {
+            {
+                let mut dw = self.world.as_dim_world(DimensionId::End);
+                for (bp, st) in exit_portal_blocks {
+                    dw.set_block_state(bp, st);
+                }
+            }
+            let rm_bar = encode_play_boss_event_remove(duuid);
+            let rm_dragon = encode_play_remove_entities(&[dragon_eid]);
+            let mut end_killers = Vec::new();
+            for (ph, p) in self.players.iter_mut() {
+                let _ = p.tx.send(rm_bar.clone());
+                if p.dimension == DimensionId::End {
+                    let _ = p.tx.send(rm_dragon.clone());
+                    add_experience_points(&mut p.xp_level, &mut p.xp_progress, &mut p.xp_total, xp_reward);
+                    let _ = p.tx.send(encode_play_set_experience(
+                        p.xp_progress,
+                        p.xp_level,
+                        p.xp_total,
+                    ));
+                    end_killers.push(ph);
+                }
+            }
+            for ph in end_killers {
+                self.award_player_advancements(ph, |adv| {
+                    adv.check_entity_killed("minecraft:ender_dragon")
+                });
+            }
+        } else {
+            let bpkt = encode_play_boss_event_update_progress(duuid, dprog);
+            for (_, p) in self.players.iter() {
+                if p.dimension == DimensionId::End {
+                    let _ = p.tx.send(bpkt.clone());
+                }
+            }
+        }
+    }
+
+    fn destroy_end_crystal(&mut self, crystal_eid: i32) {
+        let crystal_pos = {
+            let Some(ref mut fight) = self.dragon_fight else {
+                return;
+            };
+            let pos = fight
+                .crystals
+                .iter()
+                .find(|c| c.alive && c.entity_id == crystal_eid)
+                .map(|c| c.pos);
+            let _ = fight.destroy_crystal(crystal_eid);
+            pos
+        };
+        let dprog = self
+            .dragon_fight
+            .as_ref()
+            .map(|f| f.boss_progress())
+            .unwrap_or(0.0);
+        let duuid = self.dragon_boss_uuid;
+        let rm_crystal = encode_play_remove_entities(&[crystal_eid]);
+        let bpkt = encode_play_boss_event_update_progress(duuid, dprog);
+        for (_, p) in self.players.iter() {
+            if p.dimension == DimensionId::End {
+                let _ = p.tx.send(rm_crystal.clone());
+                let _ = p.tx.send(bpkt.clone());
+            }
+        }
+        if let Some(cpos) = crystal_pos {
+            self.trigger_explosion_in(DimensionId::End, cpos, 6.0, false);
+        }
+    }
+
     fn remove_world_entity(&mut self, handle: Handle<WorldEntity>) -> Option<i32> {
         let removed = self.entities.remove(handle)?;
         self.entity_dims.remove(&removed.entity_id);
@@ -2585,6 +2787,34 @@ impl SimState {
                             .find_map(|(ph, p)| if p.entity_id == owner_eid { Some(ph) } else { None });
                         if let Some(oh) = killer_h {
                             self.award_player_advancements(oh, |adv| adv.check_entity_killed(&mtype));
+                        }
+                    }
+                } else if let Some(w_idx) = self.wither_bosses.iter().position(|w| {
+                    self.entity_dim(w.entity_id) == edim && w.pos.distance_to_sqr(hit_pos) <= 12.25
+                }) {
+                    self.apply_wither_damage(w_idx, damage);
+                } else if edim == DimensionId::End {
+                    let crystal_eid = self.dragon_fight.as_ref().and_then(|f| {
+                        f.crystals.iter().find_map(|c| {
+                            if c.alive && c.pos.distance_to_sqr(hit_pos) <= 9.0 {
+                                Some(c.entity_id)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    if let Some(ceid) = crystal_eid {
+                        self.destroy_end_crystal(ceid);
+                    } else {
+                        let dragon_hit = self.dragon_fight.as_ref().and_then(|f| {
+                            if !f.dragon_killed && f.pos.distance_to_sqr(hit_pos) <= 36.0 {
+                                f.dragon_eid
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(deid) = dragon_hit {
+                            self.apply_dragon_damage(deid, damage);
                         }
                     }
                 }
@@ -8120,100 +8350,17 @@ fn process_event(
                             );
                         }
                     } else if let Some(w_idx) = sim.wither_bosses.iter().position(|w| w.entity_id == target_eid) {
-                        let wact = sim.wither_bosses[w_idx].damage(attack_dmg, false);
-                        let (wuuid, wprog) = (sim.wither_bosses[w_idx].boss_uuid, sim.wither_bosses[w_idx].boss_progress());
-                        if let WitherAction::Died { pos, xp_reward, .. } = wact {
-                            sim.wither_bosses.remove(w_idx);
-                            let rm_bar = encode_play_boss_event_remove(wuuid);
-                            for (_, other) in sim.players.iter() {
-                                let _ = other.tx.send(rm_bar.clone());
-                            }
-                            if let Some(star) = mc_data::items::item_by_name("minecraft:nether_star") {
-                                let se = sim.alloc_entity_id();
-                                sim.spawn_world_entity_in(
-                                    pdim,
-                                    WorldEntity::spawn_item(
-                                        se,
-                                        pos,
-                                        Vec3::new(0.0, 0.2, 0.0),
-                                        ItemStack::new(star.id, 1),
-                                        10,
-                                    ),
-                                );
-                            }
-                            if let Some(p) = sim.players.get_mut(handle) {
-                                add_experience_points(&mut p.xp_level, &mut p.xp_progress, &mut p.xp_total, xp_reward);
-                                let _ = p.tx.send(encode_play_set_experience(p.xp_progress, p.xp_level, p.xp_total));
-                            }
-                        } else {
-                            let bpkt = encode_play_boss_event_update_progress(wuuid, wprog);
-                            for (_, other) in sim.players.iter() {
-                                let _ = other.tx.send(bpkt.clone());
-                            }
-                        }
-                    } else if let Some(ref mut fight) = sim.dragon_fight {
-                        if fight.dragon_eid == Some(target_eid) {
-                            let dact = fight.damage_dragon(attack_dmg);
-                            let dprog = fight.boss_progress();
-                            let duuid = sim.dragon_boss_uuid;
-                            if let DragonAction::Defeated {
-                                xp_reward,
-                                exit_portal_blocks,
-                                ..
-                            } = dact
-                            {
-                                {
-                                    let mut dw = sim.world.as_dim_world(DimensionId::End);
-                                    for (bp, st) in exit_portal_blocks {
-                                        dw.set_block_state(bp, st);
-                                    }
-                                }
-                                let rm_bar = encode_play_boss_event_remove(duuid);
-                                let rm_dragon = encode_play_remove_entities(&[target_eid]);
-                                let mut end_killers = Vec::new();
-                                for (ph, p) in sim.players.iter_mut() {
-                                    let _ = p.tx.send(rm_bar.clone());
-                                    if p.dimension == DimensionId::End {
-                                        let _ = p.tx.send(rm_dragon.clone());
-                                        add_experience_points(
-                                            &mut p.xp_level,
-                                            &mut p.xp_progress,
-                                            &mut p.xp_total,
-                                            xp_reward,
-                                        );
-                                        let _ = p.tx.send(encode_play_set_experience(
-                                            p.xp_progress,
-                                            p.xp_level,
-                                            p.xp_total,
-                                        ));
-                                        end_killers.push(ph);
-                                    }
-                                }
-                                for ph in end_killers {
-                                    sim.award_player_advancements(ph, |adv| {
-                                        adv.check_entity_killed("minecraft:ender_dragon")
-                                    });
-                                }
-                            } else {
-                                let bpkt = encode_play_boss_event_update_progress(duuid, dprog);
-                                for (_, p) in sim.players.iter() {
-                                    if p.dimension == DimensionId::End {
-                                        let _ = p.tx.send(bpkt.clone());
-                                    }
-                                }
-                            }
-                        } else if fight.crystals.iter().any(|c| c.alive && c.entity_id == target_eid) {
-                            let _dact = fight.destroy_crystal(target_eid);
-                            let dprog = fight.boss_progress();
-                            let duuid = sim.dragon_boss_uuid;
-                            let rm_crystal = encode_play_remove_entities(&[target_eid]);
-                            let bpkt = encode_play_boss_event_update_progress(duuid, dprog);
-                            for (_, p) in sim.players.iter() {
-                                if p.dimension == DimensionId::End {
-                                    let _ = p.tx.send(rm_crystal.clone());
-                                    let _ = p.tx.send(bpkt.clone());
-                                }
-                            }
+                        sim.apply_wither_damage(w_idx, attack_dmg);
+                    } else if let Some((dragon_hit, crystal_hit)) = sim.dragon_fight.as_ref().map(|f| {
+                        (
+                            f.dragon_eid == Some(target_eid),
+                            f.crystals.iter().any(|c| c.alive && c.entity_id == target_eid),
+                        )
+                    }) {
+                        if dragon_hit {
+                            sim.apply_dragon_damage(target_eid, attack_dmg);
+                        } else if crystal_hit {
+                            sim.destroy_end_crystal(target_eid);
                         }
                     }
                 }
@@ -8238,24 +8385,7 @@ fn process_event(
                         }
                     }
                     CommandAction::SetGamemode(gm) => {
-                        if let Some(p) = sim.players.get_mut(handle) {
-                            p.gamemode = gm;
-                            let _ = p.tx.send(encode_play_game_event(3, gm as f32));
-                            let _ = p.tx.send(abilities_packet_for_gamemode(gm));
-                            let label = match gm {
-                                0 => "Survival",
-                                1 => "Creative",
-                                2 => "Adventure",
-                                3 => "Spectator",
-                                _ => "Unknown",
-                            };
-                            if let Ok(pkt) = encode_play_system_chat(
-                                &format!("Set own game mode to {label} Mode"),
-                                false,
-                            ) {
-                                let _ = p.tx.send(pkt);
-                            }
-                        }
+                        sim.set_player_gamemode(handle, gm, true);
                     }
                     CommandAction::Teleport { target, pos: dest } => {
                         let targets = sim.resolve_target_players(handle, target.as_deref());
@@ -9164,8 +9294,13 @@ fn process_event(
                 }
             }
             PlayExtra3Serverbound::PickItemFromEntity { entity_id, .. } => {
+                let pdim = sim
+                    .players
+                    .get(handle)
+                    .map(|p| p.dimension)
+                    .unwrap_or(DimensionId::Overworld);
                 let egg_name = sim.entities.iter().find_map(|(_, e)| {
-                    if e.entity_id == entity_id {
+                    if e.entity_id == entity_id && sim.entity_dim(e.entity_id) == pdim {
                         if let EntityKind::Mob { ref type_name, .. } = e.kind {
                             let short = type_name.strip_prefix("minecraft:").unwrap_or(type_name);
                             Some(format!("minecraft:{short}_spawn_egg"))
@@ -9257,12 +9392,7 @@ fn process_event(
 
         TickEvent::Extra4Packet { handle, packet } => match packet {
             PlayExtra4Serverbound::ChangeGameMode { gamemode } => {
-                let gm = gamemode.clamp(0, 3);
-                if let Some(p) = sim.players.get_mut(handle) {
-                    p.gamemode = gm;
-                    let _ = p.tx.send(encode_play_game_event(3, gm as f32));
-                    let _ = p.tx.send(abilities_packet_for_gamemode(gm));
-                }
+                sim.set_player_gamemode(handle, gamemode, false);
             }
             PlayExtra4Serverbound::SetGameRule { entries } => {
                 let mut applied: Vec<(String, String)> = Vec::new();
@@ -9433,26 +9563,24 @@ fn process_event(
                 let dest = sim
                     .players
                     .iter()
-                    .find_map(|(_, pl)| if pl.profile.uuid == uuid { Some(pl.pos) } else { None })
+                    .find_map(|(_, pl)| {
+                        if pl.profile.uuid == uuid {
+                            Some((pl.dimension, pl.pos))
+                        } else {
+                            None
+                        }
+                    })
                     .or_else(|| {
-                        sim.entities
-                            .iter()
-                            .find_map(|(_, ent)| if ent.uuid == uuid { Some(ent.pos) } else { None })
+                        sim.entities.iter().find_map(|(_, ent)| {
+                            if ent.uuid == uuid {
+                                Some((sim.entity_dim(ent.entity_id), ent.pos))
+                            } else {
+                                None
+                            }
+                        })
                     });
-                if let (Some(target_pos), Some(p)) = (dest, sim.players.get_mut(handle)) {
-                    if p.gamemode == 3 {
-                        p.pos = target_pos;
-                        let tp_id = p.next_teleport_id;
-                        p.next_teleport_id += 1;
-                        let _ = p.tx.send(encode_play_player_position(
-                            tp_id,
-                            target_pos,
-                            Vec3::ZERO,
-                            p.yaw,
-                            p.pitch,
-                            0,
-                        ));
-                    }
+                if let Some((target_dim, target_pos)) = dest {
+                    sim.spectate_teleport(handle, target_dim, target_pos);
                 }
             }
             PlayExtra4Serverbound::SetJigsawBlock {
@@ -9497,26 +9625,24 @@ fn process_event(
                     let dest = sim
                         .players
                         .iter()
-                        .find_map(|(_, pl)| if pl.entity_id == teid { Some(pl.pos) } else { None })
+                        .find_map(|(_, pl)| {
+                            if pl.entity_id == teid {
+                                Some((pl.dimension, pl.pos))
+                            } else {
+                                None
+                            }
+                        })
                         .or_else(|| {
-                            sim.entities
-                                .iter()
-                                .find_map(|(_, ent)| if ent.entity_id == teid { Some(ent.pos) } else { None })
+                            sim.entities.iter().find_map(|(_, ent)| {
+                                if ent.entity_id == teid {
+                                    Some((sim.entity_dim(ent.entity_id), ent.pos))
+                                } else {
+                                    None
+                                }
+                            })
                         });
-                    if let (Some(target_pos), Some(p)) = (dest, sim.players.get_mut(handle)) {
-                        if p.gamemode == 3 {
-                            p.pos = target_pos;
-                            let tp_id = p.next_teleport_id;
-                            p.next_teleport_id += 1;
-                            let _ = p.tx.send(encode_play_player_position(
-                                tp_id,
-                                target_pos,
-                                Vec3::ZERO,
-                                p.yaw,
-                                p.pitch,
-                                0,
-                            ));
-                        }
+                    if let Some((target_dim, target_pos)) = dest {
+                        sim.spectate_teleport(handle, target_dim, target_pos);
                     }
                 }
             }
